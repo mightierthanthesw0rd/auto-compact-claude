@@ -55,6 +55,7 @@ Then these blocks, in this order, omitting any that are empty:
 | Decisions Locked | One line each plus a pointer. If unsure a decision was final, put it under Open Questions. |
 | Deferred | Item plus trigger. |
 | Gotchas | Symptom plus guard. A fact already recorded in a project file is referenced by file and section, not copied. |
+| Procedures | Anything this session will have to run again (a command, an agent spawn, a test run) with its exact settings, or a pointer to the file that holds them. |
 | Open Questions | |
 | Next | Ordered. Ends with "on go: ..." or "wait for the user". |
 | Pointers | Things to re-read rather than recall, and any file this session created or changed that git does not track (scratchpad, memory, temp folders), with absolute paths. Keep a pointer to the source of any claim a later session may need to re-check (a log, a report, a transcript); leave out a pointer that nothing depends on. |
