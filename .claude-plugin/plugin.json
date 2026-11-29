@@ -1,0 +1,46 @@
+{
+  "name": "auto-compact",
+  "version": "0.1.0",
+  "description": "Writes a handoff and compacts the session automatically when the context grows past a threshold, never resuming work without a go-ahead.",
+  "author": {
+    "name": "Alden Penn"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "softThreshold": {
+      "type": "number",
+      "title": "Soft threshold (tokens)",
+      "description": "Context size at which auto-compact asks Claude to write a handoff and compact. Claude may answer not now.",
+      "default": 150000,
+      "min": 1
+    },
+    "hardThreshold": {
+      "type": "number",
+      "title": "Hard threshold (tokens)",
+      "description": "Context size at which the ask is forced: Claude cannot answer not now, and any not-now backoff is skipped.",
+      "default": 300000,
+      "min": 1
+    },
+    "retryTurns": {
+      "type": "number",
+      "title": "Retry after (turns)",
+      "description": "After a not-now, ask again at this many turn ends, or after retryMinutes, whichever comes first.",
+      "default": 3,
+      "min": 1
+    },
+    "retryMinutes": {
+      "type": "number",
+      "title": "Retry after (minutes)",
+      "description": "After a not-now, ask again at the first turn end this many minutes later, or after retryTurns, whichever comes first.",
+      "default": 5,
+      "min": 1
+    },
+    "countdownSeconds": {
+      "type": "number",
+      "title": "Countdown (seconds)",
+      "description": "Seconds the countdown banner shows before Claude is asked to write a handoff. 0 skips the countdown.",
+      "default": 5,
+      "min": 0
+    }
+  }
+}

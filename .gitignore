@@ -1,3 +1,5 @@
 .DS_Store
 build/**/*.jpeg
 build/**/*.heic
+tsconfig.json
+.claude-plugin/types/

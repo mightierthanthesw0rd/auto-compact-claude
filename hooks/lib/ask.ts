@@ -1,0 +1,37 @@
+import { ASK_TAG } from './constants'
+import type { Mode } from './reducer'
+
+export { ASK_TAG } from './constants'
+
+export type AskInput = { mode: Mode; focus?: string; tokens: number | null; attempt: 1 | 2; softThreshold: number; hardThreshold: number }
+
+export function buildAsk(i: AskInput): string {
+  const lines: string[] = [
+    ASK_TAG,
+    `Context is at ${i.tokens ?? 'unknown'} tokens (soft threshold ${i.softThreshold}, hard threshold ${i.hardThreshold}). Mode: ${i.mode}.`,
+  ]
+  if (i.attempt === 2) lines.push('Attempt 2 of 2: the previous forced handoff attempt failed.')
+  if (i.focus) lines.push(`Focus: ${i.focus}`)
+  lines.push(
+    'Invoke the Skill tool with skill "auto-compact:handoff", passing the mode, the focus if any, the token count, and the folder <your scratchpad directory>/auto-compact/.',
+    'Then reply with marker lines only, each on its own line, at the start of the line, outside any code block or quote:',
+    'HANDOFF-READY: <path> (<N> lines) - when the handoff is written. Always write "lines", even when N is 1.',
+  )
+  if (i.mode === 'normal') {
+    lines.push('NOT-NOW: <reason> - if this is not a safe moment to compact. Give one short reason.')
+  } else {
+    lines.push('NOT-NOW is not allowed in forced mode: the handoff must be written now.')
+  }
+  lines.push(
+    'MEMORY-WRITTEN: <file>: <rule> - one line per memory file you wrote or changed during the handoff.',
+    'Do not resume work after replying, and do not treat this as a go-ahead.',
+  )
+  return lines.join('\n')
+}
+
+export function buildCompactInstructions(dir?: string): string {
+  const text =
+    'A handoff snapshot and the session rules will be re-injected after compaction, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead.'
+  if (dir === undefined) return text
+  return `${text} End the summary with this line, verbatim: "If no line starting [auto-compact] handoff.md is in your context, read ${dir}/session-rules.md, then ${dir}/handoff.md, before acting."`
+}
