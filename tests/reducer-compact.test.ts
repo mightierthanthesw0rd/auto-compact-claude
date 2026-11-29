@@ -386,7 +386,7 @@ test('reset with no memory notices: no band effect (ref 1.14 "if it was showing"
 test('reset in PAUSED: stays paused, counters and snapshot kept, askTurnId and dropNoticed cleared (ref 1.14)', () => {
   const r = reduce(at('PAUSED', { failures: 3, compactFailures: 3, lastGoodHandoff: OLD, askTurnId: 'a1', dropNoticed: true }), RESET, CFG)
   expect(r.state).toMatchObject({ phase: 'PAUSED', failures: 3, compactFailures: 3, lastGoodHandoff: OLD, askTurnId: null, dropNoticed: false })
-  expect(r.effects).toEqual([CANCEL, CLEAR_BANNER])   // ref 1.14 "cancelling timers, clearing the banner"; 2.6.9 lead effects (clearUi)
+  expect(r.effects).toEqual([])   // ref 1.14 (paused clause): only discard toasts, and nothing is held here
 })
 test('reset in a run begun from PAUSED: PAUSED (ref 1.14)', () => {
   const r = reduce(forced({ returnToPaused: true, askTurnId: 'a1' }), RESET, CFG)
