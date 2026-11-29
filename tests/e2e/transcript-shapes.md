@@ -36,22 +36,30 @@ Differences from a typed message: `origin.kind` is `"plugin"` and has `name`; ex
  session_id, apiBlockIndex}
 ```
 
+The shape lists the keys a checker needs, plus the keys every assistant row in this run carried (`advisorModel`, `promptCacheRequested`, `requestRef`, `serverClassifierRequest`, and inside `message` `container`, `stop_details`, `diagnostics`, `context_management`, `input_transformations`). Keys only on some rows: `toolInputStreamMs`, `wireToolInputs` (tool_use rows), `attributionSkill`, `attributionPlugin`, `thinkingDisplay`, `thinkingDurationMs`. The list is not otherwise exhaustive.
+
 Other assistant rows differ only in the content item: `{type: "tool_use", id, name, input, caller}` or `{type: "thinking", ...}`. One API reply can span several rows (thinking, then text). `stop_reason` is `"end_turn"` on the last. A plugin skill's row adds `attributionSkill`, `attributionPlugin`.
 
 ## 4. SessionStart hook output after compaction
 
-Three-row group after the summary row, all `type: "attachment"`. The compact one is told by `attachment.hookName`:
+Four `type: "attachment"` rows follow the compact summary and the other attachments (in this run, rows 98-101), but a checker must not rely on the count or position: it depends on how many SessionStart hooks the user has. The kinds:
+
+- One `hook_success` row per command hook, with `attachment.hookName: "SessionStart:compact"` (here three: superpowers, ponytail, auto-compact). Tell them apart by `attachment.command` (the plugin's ends `hooks/inject-hook.mjs"`).
+- One `hook_additional_context` row for all of them together, with `attachment.hookName: "SessionStart"` (no `:compact` suffix). So the hook name tells the compact hook only on `hook_success` rows.
 
 ```
 hook_success:            {type: "attachment", attachment: {type: "hook_success", hookName: "SessionStart:compact",
                           hookEvent: "SessionStart", toolUseID, command, content: string, stdout: string,
                           stderr: string, exitCode: number, durationMs: number}}
+                         (the same keys on every one; the plugin's row has an empty `content` and its JSON on `stdout`.
+                          A hook whose output the host renders also has `hookKinds: [string]`, `rendered`, `renderedRole`:
+                          here the ponytail row, not the plugin's)
 hook_additional_context: {type: "attachment", attachment: {type: "hook_additional_context", hookName: "SessionStart",
                           hookEvent: "SessionStart", toolUseID, content: [string], hookKinds: [string]},
                           rendered: [{content: string}], renderedRole: string}
 ```
 
-There is one `hook_success` row per command hook (each with its own `command`), and one `hook_additional_context` row whose `content` has one string per hook that returned context. The plugin's own text is the entry whose `hookKinds` entry begins `PluginHookText` (`hookKinds` lines up with `content` by index). The `startup` hook rows have the same shapes with `hookName: "SessionStart:startup"`.
+Finding the plugin's pointer lines: take the row with `type: "attachment"` and `attachment.type: "hook_additional_context"` after the `compact_boundary` row, and look in `attachment.content` (an array of strings, one per hook that returned context) for the entry that starts `[auto-compact]`. That entry holds the pointer lines, one per line. Do not match on `hookName` alone, and do not use a fixed row count. The same text is also in the JSON `attachment.stdout` of the plugin's `hook_success` row (found by its `command`). The `startup` hook rows have the same shapes with `hookName: "SessionStart:startup"`.
 
 ## 5. The compact boundary and summary
 
