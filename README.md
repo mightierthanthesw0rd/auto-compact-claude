@@ -15,9 +15,11 @@ claude plugin install auto-compact@auto-compact-claude
 
 Use the path to your clone in place of `/path/to/auto-compact-claude`.
 
+The plugin runs from the clone itself, not from a copy: a new session uses whatever the clone holds at that moment, including after a branch switch.
+
 ## Options
 
-Five options, set in user settings under `pluginConfigs["auto-compact"].options`. For a `--plugin-dir` load the key is `pluginConfigs["auto-compact@inline"].options`. The installed key is not yet confirmed, so check it with the load line in the debug log (see below).
+Five options, set in user settings under `pluginConfigs["auto-compact@auto-compact-claude"].options` for the install above. For a `--plugin-dir` load the key is `pluginConfigs["auto-compact@inline"].options`. The load line in the debug log (see below) shows the values in effect.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -42,7 +44,7 @@ The plugin writes `dbg id=...` lines to the debug log. Turn the log on with one 
 - `/debug` in a session
 - the `DEBUG` environment variable
 
-The load line in the log shows the options in effect and the settings key the plugin read them from.
+The load line in the log shows the options in effect, after defaults are applied.
 
 Claude Desktop has no documented debug file, and no documented way to turn the debug log on. Until that is confirmed, debug the plugin from the CLI (`claude --desktop` also accepts the `--debug` flags, untested here).
 
@@ -52,7 +54,7 @@ Claude Desktop has no documented debug file, and no documented way to turn the d
 claude plugin disable auto-compact --scope local
 ```
 
-Run it from the repository. That this overrides a user-level install is checked at install time (`docs/host-facts.md` row 25); until then, confirm with the debug log that no `load=1` line appears. To turn it off for the current session only, use `/auto-compact:pause`.
+Run it from the repository. It overrides a user-level install: in that repository the plugin does not register, and no `load=1` line appears in the debug log. To turn it off for the current session only, use `/auto-compact:pause`.
 
 ## Known limits
 
