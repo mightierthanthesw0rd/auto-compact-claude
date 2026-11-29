@@ -12,6 +12,12 @@ assert.equal(ok.id, '7f3a', 'picks the first load id with an ask, not the decoy 
 assert.deepEqual(ok.res.map((r) => r.status), Array(9).fill('PASS'))
 assert.equal(exitCode(ok), 0)
 
+// An earlier run in the same debug file must not win over the run the transcript belongs to.
+const earlier = 'x [DEBUG] [auto-compact] $.ui.log (to debug): dbg id=aaaa ev=countdown.done ph=COUNTDOWN>ASKING fx=banner,submitAsk\n'
+const withSid = '{"type":"system","sessionId":"00000000-0000-0000-0000-000000000000"}\n' + tr
+assert.equal(check(earlier + dbg, hand, withSid).id, '7f3a', 'picks the run whose handoff path names the transcript session')
+assert.equal(check(earlier + dbg, hand, tr).id, 'aaaa', 'without a session id it falls back to the first run with an ask')
+
 const noBox = check(dbg.split('\n').filter((l) => !/id=7f3a kind=box/.test(l)).join('\n'), hand, tr)
 assert.equal(status(noBox, 6), 'FAIL')
 assert.equal(exitCode(noBox), 1)

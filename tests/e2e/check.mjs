@@ -40,9 +40,12 @@ const userText = (r) => {
 export function check(debugText, handoffText, transcriptText) {
   const all = parseDebug(debugText)
   const ids = [...new Set(all.map((l) => l.id))]
-  const id = ids.find((i) => all.some((l) => l.id === i && l.ph === 'COUNTDOWN>ASKING')) ?? ids[0]
-  const ls = all.filter((l) => l.id === id)
   const rows = rowsOf(transcriptText)
+  // A debug file can hold several runs: prefer the one whose handoff path names the transcript's session.
+  const sid = rows.find((r) => r.sessionId)?.sessionId
+  const id = (sid && ids.find((i) => all.some((l) => l.id === i && l.kind === 'stat' && (l.path ?? '').includes(`/${sid}/`))))
+    ?? ids.find((i) => all.some((l) => l.id === i && l.ph === 'COUNTDOWN>ASKING')) ?? ids[0]
+  const ls = all.filter((l) => l.id === id)
   const res = []
   const add = (n, name, ok, why) => res.push({ n, name, status: ok ? 'PASS' : 'FAIL', why: ok ? '' : why })
 
