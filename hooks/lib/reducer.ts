@@ -452,7 +452,7 @@ function isOwnAsk(text: string): boolean {
 // A plugin's message, not Alden's: our own ask, or a first line the host writes for a plugin's
 // message ("The auto-compact plugin sent a message:").
 function isPluginMessage(text: string): boolean {
-  return isOwnAsk(text) || /^The .+ plugin sent a message:$/.test(trimmedLines(text)[0])
+  return isOwnAsk(text) || /^The .+ plugin sent a message:$/.test(trimmedLines(text)[0] ?? '')
 }
 
 // Decision 41: a main-agent turn that starts while the countdown runs cancels it, whatever started

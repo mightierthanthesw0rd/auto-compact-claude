@@ -73,3 +73,10 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
 - **Chosen**: Marketplace name `auto-compact-claude`, one plugin `auto-compact` with source `./`, at the repository root.
 - **Why**: It follows from the root layout (entry 2). This form passes validation on 2.1.332. If the install in build step 7 refuses it, the file is removed and the repository is named in `CLAUDE_CODE_PLUGIN_DIRS` instead.
 - **Ruled by**: the author, in the approved design.
+
+## 11. Index reads made safe for `noUncheckedIndexedAccess`
+
+- **Sources said**: Ref A.6 (`markers.ts` L30, L37) reads the regex groups `ready[1]`, `ready[2]`, `memory[1]` and `memory[2]` directly. Recovered `reducer.ts` L455 (`isPluginMessage`) passes `trimmedLines(text)[0]` straight to the regex test. The tsconfig that 2.1.332 generates sets `noUncheckedIndexedAccess`, so `tsc` and `validate --strict` report all five reads as `string | undefined` (host-facts finding F1).
+- **Chosen**: Each read gets `?? ''`.
+- **Why**: Behaviour does not change. A regex that matched has every one of these groups set, because `(.+)` and `(\d+)` cannot match empty. `split` always returns at least one item. An empty or missing first line fails `/^The .+ plugin sent a message:$/` either way: `test('')` is false, as `test(undefined)` was. The copy of the marker rule in `inject-format.mjs` is plain JavaScript, is not type-checked, and is unchanged.
+- **Ruled by**: controller, under the author's 2026-11-29 rule.

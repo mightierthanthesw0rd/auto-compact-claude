@@ -27,14 +27,14 @@ export function parseMarkers(answer: string): Markers {
     const ready = HANDOFF_READY.exec(line)
     if (ready) {
       if (out.handoffReady === undefined) {
-        out.handoffReady = { path: ready[1], lines: parseInt(ready[2], 10) }
+        out.handoffReady = { path: ready[1] ?? '', lines: parseInt(ready[2] ?? '', 10) }
       }
       continue
     }
 
     const memory = MEMORY_WRITTEN.exec(line)
     if (memory) {
-      out.memoryWritten.push({ file: memory[1], rule: memory[2] })
+      out.memoryWritten.push({ file: memory[1] ?? '', rule: memory[2] ?? '' })
       continue
     }
 
