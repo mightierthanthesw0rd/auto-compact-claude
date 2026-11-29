@@ -4,7 +4,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DEST=/private/tmp/auto-compact-e2e
+# Optional: $1 = destination folder, $2 = model (adds --model to the printed command).
+DEST="${1:-/private/tmp/auto-compact-e2e}"
+MODEL="${2:-}"
 
 mkdir -p "$DEST/.claude"
 
@@ -22,4 +24,4 @@ done
 cp "$SCRIPT_DIR/settings.json" "$DEST/.claude/settings.json"
 
 echo "Fixtures ready in $DEST. Run this command yourself (not run by this script):"
-echo "cd $DEST && claude --plugin-dir $REPO_ROOT --debug-file $DEST/debug.log --settings $DEST/.claude/settings.json"
+echo "cd $DEST && claude --plugin-dir $REPO_ROOT --debug-file $DEST/debug.log --settings $DEST/.claude/settings.json${MODEL:+ --model $MODEL}"
