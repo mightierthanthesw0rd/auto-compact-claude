@@ -59,7 +59,7 @@ Then these blocks, in this order, omitting any that are empty:
 | Pointers | Things to re-read rather than recall. Leave out evidence pointers unless the next step needs them. |
 | Retired since last snapshot | Every item in `handoff.prev1.md` not carried forward, with a reason: done + sha, superseded, or no longer relevant. |
 
-Size: target 40-60 lines; soft cap 80 lines or about 8k chars, whichever comes first. Overflow goes to `decisions.md`, `done.md` or `research.md` in the same folder (append-only is fine; they are never injected). Never truncate. Use pointers, not copies. Never copy rules already in CLAUDE.md or memory.
+Size: target 40-60 lines; soft cap 80 lines or about 8k chars, whichever comes first. Overflow goes to `decisions.md`, `done.md` or `research.md` in the same folder (append-only is fine). Nothing points at these files after compaction, so list each one you wrote or appended to under Pointers, with its absolute path and one line on what it holds. Never truncate. Use pointers, not copies. Never copy rules already in CLAUDE.md or memory.
 
 ## Step 4: `session-rules.md`
 
