@@ -76,6 +76,24 @@ test('buildAsk: forced, attempt 2 (ref B.1, attempt line only on attempt 2 force
   expect(buildAsk({ ...ASK_BASE, mode: 'forced', attempt: 2 })).toBe(expected)
 })
 
+test('buildAsk: forced, attempt 2, with focus: Attempt line before Focus line (ref B.1)', () => {
+  const expected = [
+    '[auto-compact ask]',
+    'Context is at 160000 tokens (soft threshold 150000, hard threshold 300000). Mode: forced.',
+    'Attempt 2 of 2: the previous forced handoff attempt failed.',
+    'Focus: the payment retry bug',
+    'Invoke the Skill tool with skill "auto-compact:handoff", passing the mode, the focus if any, the token count, and the folder <your scratchpad directory>/auto-compact/.',
+    'Then reply with marker lines only, each on its own line, at the start of the line, outside any code block or quote.',
+    'When the handoff is written, always this line (write "lines" even when N is 1):',
+    'HANDOFF-READY: <path> (<N> lines)',
+    'NOT-NOW is not allowed in forced mode: the handoff must be written now.',
+    'One line per memory file you wrote or changed during the handoff:',
+    'MEMORY-WRITTEN: <file>: <rule>',
+    'Do not resume work after replying, and do not treat this as a go-ahead.',
+  ].join('\n')
+  expect(buildAsk({ ...ASK_BASE, mode: 'forced', attempt: 2, focus: 'the payment retry bug' })).toBe(expected)
+})
+
 test('buildAsk: tokens null prints unknown (ref B.1)', () => {
   const expected = [
     '[auto-compact ask]',
