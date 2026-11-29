@@ -43,7 +43,7 @@ export function formatEventLine(id: string, before: State, event: Event, after: 
     pairs.push(['reason', event.reason], ['main', event.isMainAgent], ['len', len], ['markers', markers], ['pathok', pathok], ['near', near])
   }
   const parts = join(pairs)
-  const err = event.type === 'handler.error' ? ` err=${JSON.stringify(event.message)}` : ''
+  const err = event.type === 'handler.error' ? ` err=${event.message == null ? '-' : JSON.stringify(event.message)}` : ''
   return `${parts}${err} fx=${effects.length ? effects.map((e) => e.type).join(',') : '-'}`
 }
 

@@ -1,7 +1,7 @@
 import { test, expect } from 'claude-code/testing'
 import { formatAdapterLine, formatEventLine, formatLoadLine } from '../hooks/lib/debug-line'
 import { initialState } from '../hooks/lib/reducer'
-import type { Config, Event, State } from '../hooks/lib/reducer'
+import type { Config, Effect, Event, State } from '../hooks/lib/reducer'
 
 const CFG: Config = { softThreshold: 150000, hardThreshold: 300000, retryTurns: 3, retryMinutes: 5, countdownSeconds: 5 }
 const PATH = '/private/tmp/x/auto-compact/handoff.md'
@@ -88,4 +88,28 @@ test('path with a space stays one token', () => {
   expect(out).toContain('err="no \\"file\\""')
   const tokens = out.match(/(?:[^\s"]|"(?:[^"\\]|\\.)*")+/g) ?? []
   expect(tokens.filter((t) => t.startsWith('path=')).length).toBe(1)
+})
+
+test('missing handler.error message writes err=-', () => {
+  const e = { type: 'handler.error' } as unknown as Event
+  expect(formatEventLine('7f3a', st(), e, st(), [])).toContain(' err=- fx=-')
+})
+
+test('one row per remaining event type', () => {
+  const rows: [Event, Partial<State>, Partial<State>, Effect[], string][] = [
+    [{ type: 'handoff.check', path: PATH, ok: true, nowMs: 1 }, { phase: 'COMPACTING' }, { phase: 'COMPACTING' }, [{ type: 'scheduleCompact', delayMs: 10 }], 'COMPACTING>COMPACTING fx=scheduleCompact'],
+    [{ type: 'compact.called' }, { phase: 'COMPACTING' }, { phase: 'COMPACTING', compact: 'calling' }, [], 'COMPACTING>COMPACTING'],
+    [{ type: 'compact.result', nowMs: 1, result: { tokensBefore: 5, tokensAfter: 2 } }, { phase: 'COMPACTING' }, { phase: 'WATCH' }, [{ type: 'rememberHandoff', path: PATH }, { type: 'banner', text: null }], 'COMPACTING>WATCH'],
+    [{ type: 'command.pause' }, { phase: 'WATCH' }, { phase: 'PAUSED' }, [{ type: 'cancelTimers' }], 'WATCH>PAUSED'],
+    [{ type: 'turn.start', isMainAgent: true, text: 'SECRET', turnId: 't' }, { phase: 'COUNTDOWN' }, { phase: 'WATCH' }, [{ type: 'cancelTimers' }], 'COUNTDOWN>WATCH'],
+    [{ type: 'prompt.submit', text: 'SECRET', fromComposer: true, isCommand: false, hasAttachments: false, isMeta: false }, { phase: 'ASKING' }, { phase: 'ASKING', held: ['SECRET'] }, [{ type: 'holdPrompt' }], 'ASKING>ASKING'],
+    [{ type: 'ask.dropped', reason: 'r', nowMs: 1 }, { phase: 'ASKING' }, { phase: 'WATCH' }, [], 'ASKING>WATCH'],
+    [{ type: 'reset' }, { phase: 'PAUSED' }, { phase: 'WATCH' }, [], 'PAUSED>WATCH'],
+  ]
+  for (const [ev, b, a, fx, want] of rows) {
+    const out = formatEventLine('7f3a', st(b), ev, st(a), fx)
+    expect(out).toContain(`ev=${ev.type} ph=${want.split(' ')[0]}`)
+    expect(out.endsWith(` fx=${fx.length ? fx.map((e) => e.type).join(',') : '-'}`)).toBe(true)
+    expect(out).not.toContain('SECRET')
+  }
 })
