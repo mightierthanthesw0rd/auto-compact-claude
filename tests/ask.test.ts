@@ -29,7 +29,7 @@ test('buildAsk: normal with focus (ref B.1)', () => {
   const expected = [
     '[auto-compact ask]',
     'Context is at 160000 tokens (soft threshold 150000, hard threshold 300000). Mode: normal.',
-    '[Focus: the payment retry bug]',
+    'Focus: the payment retry bug',
     'Invoke the Skill tool with skill "auto-compact:handoff", passing the mode, the focus if any, the token count, and the folder <your scratchpad directory>/auto-compact/.',
     'Then reply with marker lines only, each on its own line, at the start of the line, outside any code block or quote.',
     'When the handoff is written, always this line (write "lines" even when N is 1):',
@@ -63,7 +63,7 @@ test('buildAsk: forced, attempt 2 (ref B.1, attempt line only on attempt 2 force
   const expected = [
     '[auto-compact ask]',
     'Context is at 160000 tokens (soft threshold 150000, hard threshold 300000). Mode: forced.',
-    '[Attempt 2 of 2: the previous forced handoff attempt failed.]',
+    'Attempt 2 of 2: the previous forced handoff attempt failed.',
     'Invoke the Skill tool with skill "auto-compact:handoff", passing the mode, the focus if any, the token count, and the folder <your scratchpad directory>/auto-compact/.',
     'Then reply with marker lines only, each on its own line, at the start of the line, outside any code block or quote.',
     'When the handoff is written, always this line (write "lines" even when N is 1):',
