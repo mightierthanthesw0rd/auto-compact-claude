@@ -15,7 +15,15 @@ claude plugin install auto-compact@auto-compact-claude
 
 Use the path to your clone in place of `/path/to/auto-compact-claude`.
 
-The plugin runs from the clone itself, not from a copy: a new session uses whatever the clone holds at that moment, including after a branch switch.
+The installed plugin reads its hooks and skill from the clone, not from a copy: a new session uses whatever the clone holds at that moment, including after a branch switch.
+
+## Uninstall
+
+```
+claude plugin uninstall auto-compact@auto-compact-claude
+```
+
+Or turn it off and keep it installed: `claude plugin disable auto-compact@auto-compact-claude`. Either way, these stay behind: the handoff files (`handoff.md`, `handoff.prev1.md`, `handoff.prev2.md`, `session-rules.md`) in the `auto-compact` folder of each session's scratchpad; any memory entries a handoff wrote (each was reported as a `MEMORY-WRITTEN` line and toast); and the marketplace registration, which `claude plugin marketplace remove auto-compact-claude` removes.
 
 ## Options
 
@@ -56,6 +64,8 @@ claude plugin disable auto-compact --scope local
 
 Run it from the repository. It overrides a user-level install: in that repository the plugin does not register, and no `load=1` line appears in the debug log. To turn it off for the current session only, use `/auto-compact:pause`.
 
+Do this in any clone used to work on this plugin. Its sessions print marker lines as subject matter, and a `HANDOFF-READY:` line printed outside a code block, naming a handoff file written in that turn, is taken as a finished handoff and can compact that session.
+
 ## When a handoff fails
 
 - A handoff counts only if `handoff.md` is not empty and was written during the current run: after the plugin's first ask, or, for a handoff you run yourself, after that turn began. An older file is treated as missing, so a session is never compacted on a handoff left over from an earlier run.
@@ -68,4 +78,5 @@ Run it from the repository. It overrides a user-level install: in that repositor
 - A code fence must be three backticks. A `~~~` fence is not recognised.
 - Held messages are thrown away on `/clear`, on a resume, and on a plugin reload.
 - A held message and a message typed during the compaction can reach the model in either order.
+- If a held message cannot be sent after the compaction, a toast shows its first 60 characters and the full text goes back in the prompt box, but only if the box is empty.
 - The plugin does nothing in non-interactive sessions (`claude -p` and the SDK).

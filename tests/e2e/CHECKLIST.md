@@ -28,7 +28,7 @@ Repo path used below: `/Users/apenn/git-projects/auto-compact/auto-compact-claud
    grep ' dbg id=' /private/tmp/auto-compact-e2e/debug.log | head -3
    ```
 
-   You should see: a line with `load=1 v=0.1.0 surface=terminal soft=30000 hard=60000 turns=3 minutes=5 countdown=5`. If nothing appears, the plugin did not load: stop and tell the controller.
+   You should see: a line with `load=1 v=0.1.0 surface=terminal soft=30000 hard=60000 turns=3 minutes=5 countdown=5`. If nothing appears, the plugin did not load: stop and tell the controller. Expect one `load=1` line only: `tests/e2e/settings.json` turns the installed copy off in the test folder, so only the `--plugin-dir` copy runs. Two `load=1` lines with different ids mean both copies loaded: stop and tell the controller.
 
 ## Part 2: The ask, the handoff and the held message
 
@@ -132,6 +132,8 @@ In terminal B:
 ## Part 6: The extra run (not a pass condition)
 
 This run records host row 26: what the host does with a message typed in the wait after the handoff reply. It uses a 10-second wait instead of 1 second. Its result goes to the notes, not to the checker.
+
+**Warning:** the installed plugin (`auto-compact@auto-compact-claude`) reads its hooks from this repository, so from step 22 until step 27 restores it, every new Claude Code session on this machine, in any folder, gets the 10-second wait. Do step 27 as soon as the run is over.
 
 22. In terminal B, make the delay 10 seconds, and confirm the change:
 
