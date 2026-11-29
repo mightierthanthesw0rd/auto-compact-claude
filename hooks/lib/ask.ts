@@ -14,16 +14,18 @@ export function buildAsk(i: AskInput): string {
   if (i.focus) lines.push(`Focus: ${i.focus}`)
   lines.push(
     'Invoke the Skill tool with skill "auto-compact:handoff", passing the mode, the focus if any, the token count, and the folder <your scratchpad directory>/auto-compact/.',
-    'Then reply with marker lines only, each on its own line, at the start of the line, outside any code block or quote:',
-    'HANDOFF-READY: <path> (<N> lines) - when the handoff is written. Always write "lines", even when N is 1.',
+    'Then reply with marker lines only, each on its own line, at the start of the line, outside any code block or quote.',
+    'When the handoff is written, always this line (write "lines" even when N is 1):',
+    'HANDOFF-READY: <path> (<N> lines)',
   )
   if (i.mode === 'normal') {
-    lines.push('NOT-NOW: <reason> - if this is not a safe moment to compact. Give one short reason.')
+    lines.push('If this is not a safe moment to compact, give one short reason:', 'NOT-NOW: <reason>')
   } else {
     lines.push('NOT-NOW is not allowed in forced mode: the handoff must be written now.')
   }
   lines.push(
-    'MEMORY-WRITTEN: <file>: <rule> - one line per memory file you wrote or changed during the handoff.',
+    'One line per memory file you wrote or changed during the handoff:',
+    'MEMORY-WRITTEN: <file>: <rule>',
     'Do not resume work after replying, and do not treat this as a go-ahead.',
   )
   return lines.join('\n')

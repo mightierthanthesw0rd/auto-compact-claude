@@ -101,3 +101,10 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
 - **Chosen**: The instruction says the session is given the paths of both files and reads them from disk, and keeps the instruction to keep the summary short.
 - **Why**: The plugin adds one line per file that names the file and its write time, not its content (`hooks/lib/inject-format.mjs` L28-29; observed in the first run, host row 16). The text is changed to match what the session receives.
 - **Ruled by**: the author, 2026-11-29 (skill audit entry 1a).
+
+## 15. The ask puts each marker's explanation on the line before it
+
+- **Sources said**: Ref A.5 and B.1 give the ask text with each marker and its explanation on one line, after " - ". The current text in `hooks/lib/ask.ts` L17-26 repeats that form.
+- **Chosen**: Each explanation goes on the line before its marker, so each template line stands alone and is exactly the line to send. In forced mode the NOT-NOW lines are replaced by the existing single line, as before.
+- **Why**: A model that copied the explanation into its reply would send a `HANDOFF-READY` line that does not end in `lines)`, and the parser would ignore it (`hooks/lib/markers.ts` L7). Only the form of the text changes; the markers and their meaning stay.
+- **Ruled by**: the author, 2026-11-29 (skill audit entry 15).
