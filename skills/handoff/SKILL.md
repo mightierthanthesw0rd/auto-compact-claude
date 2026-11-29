@@ -63,7 +63,7 @@ Size: target 40-60 lines; soft cap 80 lines or about 8k chars, whichever comes f
 
 ## Step 4: `session-rules.md`
 
-In the same folder; add or retire only, each rule dated. Sections: Identity (role, peer sessions); Session rules (ports, spend caps, standing authority, stop rules); Restrictions from other sessions. The injection budget after compaction is 10,000 chars in total, with `session-rules.md` injected first and in full, so keep rules short and link a file for anything long.
+In the same folder; add or retire only, each rule dated. Sections: Identity (role, peer sessions); Session rules (ports, spend caps, standing authority, stop rules); Restrictions from other sessions. After compaction the mod adds one line pointing at this file and one pointing at `handoff.md`, not their content, and the session then reads both files in full. Keep rules short and link a file for anything long.
 
 ## Step 5: durable rules
 
