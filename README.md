@@ -44,7 +44,7 @@ The plugin writes `dbg id=...` lines to the debug log. Turn the log on with one 
 
 The load line in the log shows the options in effect and the settings key the plugin read them from.
 
-Claude Desktop has no documented debug file, and no documented way to turn the debug log on. The debug log is only available from the CLI.
+Claude Desktop has no documented debug file, and no documented way to turn the debug log on. Until that is confirmed, debug the plugin from the CLI (`claude --desktop` also accepts the `--debug` flags, untested here).
 
 ## Turning it off for one repository
 
@@ -52,7 +52,7 @@ Claude Desktop has no documented debug file, and no documented way to turn the d
 claude plugin disable auto-compact --scope local
 ```
 
-Run it from the repository. To turn it off for the current session only, use `/auto-compact:pause`.
+Run it from the repository. That this overrides a user-level install is checked at install time (`docs/host-facts.md` row 25); until then, confirm with the debug log that no `load=1` line appears. To turn it off for the current session only, use `/auto-compact:pause`.
 
 ## Known limits
 
