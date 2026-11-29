@@ -48,7 +48,7 @@ Three things apply to more than one entry:
   After compaction the mod adds one line pointing at this file and one pointing at `handoff.md`, not their content, and the session then reads both files in full. Keep rules short and link a file for anything long.
   ```
 - **Reason:** Same fact as 1a. The 10,000-character figure is now only a guard against very long paths (read, `inject-format.mjs` L7-8), so it tells the writer nothing useful. The advice to keep rules short still holds, because the file is read whole after every compaction. "The mod" is the skill's own word for the plugin (L3, L79).
-- **Touches code-pinned text?** Yes. The sentence names `session-rules.md`; the new text keeps it and adds `handoff.md`.
+- **Touches code-pinned text?** Yes. The current sentence names `session-rules.md`; the new text calls it "this file" and names `handoff.md`. The `session-rules.md` token survives elsewhere (the Step 4 heading, L64), so `check-skill.mjs` still passes.
 - **Status:** pending
 
 ## 2. Overflow files are not required to be named in the handoff
