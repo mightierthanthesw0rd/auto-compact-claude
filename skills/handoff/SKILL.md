@@ -48,6 +48,7 @@ Then these blocks, in this order, omitting any that are empty:
 | Block | Content |
 |---|---|
 | Task State | 3-5 sentences, written last and checked against every other block, so it cannot contradict them. |
+| In Flight | Forced mode only. What you were in the middle of when the ask arrived: the step under way, reasoning not yet written down, results not yet reported, and the action you had planned next. Enough detail to pick it up cold. |
 | Git/Head | Live-checked, otherwise `[unverified]`. |
 | Running | Agents, worktrees, ports, awaited peer sessions. Each agent entry lists the agent's ID and its output-file path, for your own use; the rule against quoting agent IDs applies only to replies to the user. |
 | Awaiting User | Items with stable bold titles. The pending question verbatim. |
