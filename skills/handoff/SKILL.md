@@ -41,7 +41,7 @@ In the folder: `handoff.prev2.md` to `handoff.prev3.md`, `handoff.prev1.md` to `
 
 ## Step 3: write `handoff.md`
 
-First line: a header with your role, the write time, the token count and the mode.
+First line: a header with your role, the write time, the token count and the handoff mode, written as `handoff mode normal` or `handoff mode forced` so it is not read as a mode of the session.
 
 Then these blocks, in this order, omitting any that are empty:
 
