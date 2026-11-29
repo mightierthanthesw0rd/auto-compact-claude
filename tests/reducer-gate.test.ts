@@ -76,31 +76,31 @@ test('guard set, no token count: nothing, baseline stays null (ref 1.7.1)', () =
 
 // ref 1.5 normalizeConfig
 test('normalizeConfig: empty gives defaults (ref 1.5)', () => {
-  expect(normalizeConfig({})).toEqual(CFG)
+  expect(normalizeConfig({})).toEqual({ softThreshold: 200000, hardThreshold: 350000, retryTurns: 3, retryMinutes: 5, countdownSeconds: 20 })
 })
 test('normalizeConfig: valid values kept, non-integers as given (ref 1.5)', () => {
-  expect(normalizeConfig({ softThreshold: 1000.5, retryTurns: 7 })).toMatchObject({ softThreshold: 1000.5, retryTurns: 7, hardThreshold: 300000 })
+  expect(normalizeConfig({ softThreshold: 1000.5, retryTurns: 7 })).toMatchObject({ softThreshold: 1000.5, retryTurns: 7, hardThreshold: 350000 })
 })
 test('normalizeConfig: numeric string falls back to default (ref 1.5, 2.17)', () => {
-  expect(normalizeConfig({ softThreshold: '30000' }).softThreshold).toBe(150000)
+  expect(normalizeConfig({ softThreshold: '30000' }).softThreshold).toBe(200000)
 })
 test('normalizeConfig: 0 falls back (ref 1.5)', () => {
-  expect(normalizeConfig({ softThreshold: 0, retryMinutes: 0 })).toMatchObject({ softThreshold: 150000, retryMinutes: 5 })
+  expect(normalizeConfig({ softThreshold: 0, retryMinutes: 0 })).toMatchObject({ softThreshold: 200000, retryMinutes: 5 })
 })
 test('normalizeConfig: negative falls back (ref 1.5)', () => {
   expect(normalizeConfig({ retryTurns: -2 }).retryTurns).toBe(3)
 })
 for (const [n, v] of [['NaN', NaN], ['Infinity', Infinity], ['-Infinity', -Infinity], ['null', null], ['undefined', undefined]] as const) {
   test(`normalizeConfig: ${n} falls back (ref 1.5)`, () => {
-    expect(normalizeConfig({ softThreshold: v, countdownSeconds: v }).softThreshold).toBe(150000)
-    expect(normalizeConfig({ countdownSeconds: v }).countdownSeconds).toBe(5)
+    expect(normalizeConfig({ softThreshold: v, countdownSeconds: v }).softThreshold).toBe(200000)
+    expect(normalizeConfig({ countdownSeconds: v }).countdownSeconds).toBe(20)
   })
 }
 test('normalizeConfig: countdownSeconds 0 accepted (ref 1.5)', () => {
   expect(normalizeConfig({ countdownSeconds: 0 }).countdownSeconds).toBe(0)
 })
 test('normalizeConfig: countdownSeconds negative falls back (ref 1.5)', () => {
-  expect(normalizeConfig({ countdownSeconds: -1 }).countdownSeconds).toBe(5)
+  expect(normalizeConfig({ countdownSeconds: -1 }).countdownSeconds).toBe(20)
 })
 test('normalizeConfig: hard below soft becomes soft (ref 1.5)', () => {
   expect(normalizeConfig({ softThreshold: 200000, hardThreshold: 100000 })).toMatchObject({ softThreshold: 200000, hardThreshold: 200000 })

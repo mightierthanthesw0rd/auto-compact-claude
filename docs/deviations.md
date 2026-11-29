@@ -115,3 +115,10 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
 - **Chosen**: In `verifyHandoff` the clock read moved into a local, `nowMs`, shared by `age` (from `mtimeMs`) and the `handoff.check` dispatch. The load line is written in every session, interactive or not; the gated hooks write no lines when the session is not interactive.
 - **Why**: `age` needs a current time. One shared read keeps the original order (stat, clock, dispatch) and the same number of host calls. A load line in a `-p` run shows that the plugin loaded and passed everything through.
 - **Ruled by**: controller, under the author's 2026-11-29 rule.
+
+## 17. Default thresholds and countdown
+
+- **Sources said**: Ref 1.5 and the design set the defaults to `softThreshold` 150000, `hardThreshold` 300000, `countdownSeconds` 5.
+- **Chosen**: 200000, 350000 and 20, in `hooks/lib/reducer.ts` (`DEFAULTS`), `.claude-plugin/plugin.json` and the README. `retryTurns` 3 and `retryMinutes` 5 are unchanged.
+- **Why**: The window on this build is about 980k tokens (`docs/host-facts.md` row 23), and a session after compaction already sits at about 45–52k (row 9), so 150k left little working room. A 20-second countdown gives time to see the banner and type to cancel.
+- **Ruled by**: the author, 2026-11-29 (STOP F decisions).

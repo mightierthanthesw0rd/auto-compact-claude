@@ -21,11 +21,11 @@ Five options, set in user settings under `pluginConfigs["auto-compact"].options`
 
 | Option | Default | Meaning |
 |---|---|---|
-| `softThreshold` | 150000 | Tokens at which Claude is asked to write a handoff and compact. Claude may answer not now. |
-| `hardThreshold` | 300000 | Tokens at which the ask is forced. Claude cannot answer not now, and any backoff is skipped. |
+| `softThreshold` | 200000 | Tokens at which Claude is asked to write a handoff and compact. Claude may answer not now. |
+| `hardThreshold` | 350000 | Tokens at which the ask is forced. Claude cannot answer not now, and any backoff is skipped. |
 | `retryTurns` | 3 | After a not-now, ask again at this many turn ends, or after `retryMinutes`, whichever comes first. |
 | `retryMinutes` | 5 | After a not-now, ask again at the first turn end this many minutes later, or after `retryTurns`, whichever comes first. |
-| `countdownSeconds` | 5 | Seconds the countdown banner shows before the ask. 0 skips the countdown. |
+| `countdownSeconds` | 20 | Seconds the countdown banner shows before the ask. 0 skips the countdown. |
 
 ## Commands
 

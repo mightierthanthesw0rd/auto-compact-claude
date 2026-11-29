@@ -52,11 +52,11 @@ export type Effect =
   | { type: 'submitUser'; text: string }                       // replay held prompts as Alden's own message (decision 35)
 
 const DEFAULTS: Config = {
-  softThreshold: 150_000,
-  hardThreshold: 300_000,
+  softThreshold: 200_000,
+  hardThreshold: 350_000,
   retryTurns: 3,
   retryMinutes: 5,
-  countdownSeconds: 5,
+  countdownSeconds: 20,
 }
 
 export function initialState(): State {

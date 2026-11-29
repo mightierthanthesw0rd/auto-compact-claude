@@ -8,7 +8,8 @@ import type { FsStat, On, PromptSubmitInput, SessionCompactResult } from 'claude
 // Every host call the plugin makes is answered here: the kit's bottom hook throws otherwise.
 
 const T0 = 1_000_000
-const TOKENS = 200_000 // above the default soft threshold (150000), below hard (300000): a normal run
+const TOKENS = 250_000 // above the default soft threshold (200000), below hard (350000): a normal run
+const COUNTDOWN_MS = 20_000 // the default countdownSeconds (20)
 const PATH = '/t/auto-compact/handoff.md'
 const READY = `HANDOFF-READY: ${PATH} (12 lines)`
 const HOLD_REASON = 'held by auto-compact until the compaction finishes' // ref B.7
@@ -136,7 +137,7 @@ const lastAsk = (h: Host): string => {
 // Threshold turn end, the countdown, the ask, and the ask turn's start (ref 2.5 hooks 2-3; ref 1.7.1-1.7.3).
 async function toAskTurn($: Engine, h: Host): Promise<void> {
   await $.turn.complete(end('ok', 't1'))
-  await h.clock.advance(5_000)
+  await h.clock.advance(COUNTDOWN_MS)
   await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask1' })
 }
 
@@ -160,13 +161,13 @@ const one = (h: Host, want: Record<string, string>): Record<string, string> => {
 
 // The full run with nothing held, as the host sees it (ref 2.5; ref 1.7.1-1.7.4; texts from B.3, B.4).
 const FULL_RUN = [
-  'banner:*** Auto-compaction in 5s ***',
+  'banner:*** Auto-compaction in 20s ***',
   'banner:*** Auto-compacting: messages will queue ***',
   'submit:ask',
   `stat:${PATH}`,
   'compact',
   'banner:null',
-  'toast:Auto-compacted 200000 -> 20000',
+  'toast:Auto-compacted 250000 -> 20000',
 ]
 
 // --- the fourteen tests of design item 23 ------------------------------------------------
@@ -176,14 +177,14 @@ test('t01 load line (design items 10, 11; docs/deviations.md entry 16)', { optio
   expect(await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })).toEqual({ cwd: '/x' })
   expect(h.debug()).toHaveLength(1)
   // item 11: the version, the surface, and the five options after defaults are applied.
-  expect(h.debug()[0]).toMatch(/^dbg id=[0-9a-f]{4} load=1 v=0\.1\.0 surface=terminal soft=120000 hard=300000 turns=3 minutes=5 countdown=5$/)
+  expect(h.debug()[0]).toMatch(/^dbg id=[0-9a-f]{4} load=1 v=0\.1\.0 surface=terminal soft=120000 hard=350000 turns=3 minutes=5 countdown=20$/)
   expect(h.plain()).toEqual([])
 })
 
 test('t02 full run from threshold to compaction (ref 2.5)', async ($, on) => {
   const h = host(on)
   expect(await $.turn.complete(end('ok', 't1'))).toEqual({ text: 'ok' }) // hook 2: always next(e)
-  await h.clock.advance(5_000)
+  await h.clock.advance(COUNTDOWN_MS)
   expect(lastAsk(h).split('\n')[0]).toBe('[auto-compact ask]') // ref B.1
   expect('asUser' in (h.submits[0]?.origin ?? {})).toBe(false)
   await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask1' })
@@ -206,7 +207,7 @@ test('t03 message typed over the ask turn is held and replayed (ref 2.5 hook 4; 
     `stat:${PATH}`,
     'compact',
     'banner:null',
-    'toast:Auto-compacted 200000 -> 20000',
+    'toast:Auto-compacted 250000 -> 20000',
     // ref 1.10 Release: one message, joined by a blank line, as the user's own, after the run's toast.
     'submit:user:first\n\nsecond',
   ])
@@ -259,17 +260,17 @@ test('t06 desktop cause 2: the file check throws (design item 11 cause table)', 
 })
 
 test('t06 desktop cause 2: the file is empty (design item 11 cause table)', async ($, on) => {
-  const h = host(on, { stat: [file(0, T0 + 5_000 - 2_100)] })
+  const h = host(on, { stat: [file(0, T0 + COUNTDOWN_MS - 2_100)] })
   await toAskTurn($, h)
   await toCompaction($, h)
   one(h, { ev: 'turn.complete', markers: 'ready', pathok: '1' })
-  // age = the clock at the check (T0 + 5000) less mtimeMs (deviation 16).
+  // age = the clock at the check (T0 + COUNTDOWN_MS) less mtimeMs (deviation 16).
   expect(one(h, { kind: 'stat' })).toEqual({ id: expect.any(String), kind: 'stat', path: JSON.stringify(PATH), ok: '0', ftype: 'file', size: '0', age: '2100' })
   expect(h.toasts()).toContain(`Handoff file missing or empty: ${PATH}`)
 })
 
 test('t07 desktop cause 3: the compact call is refused (design item 11 cause table)', async ($, on) => {
-  const h = host(on, { stat: [file(5852, T0 + 5_000 - 2_100)], compact: [new Error('a turn is running')] })
+  const h = host(on, { stat: [file(5852, T0 + COUNTDOWN_MS - 2_100)], compact: [new Error('a turn is running')] })
   await toAskTurn($, h)
   await toCompaction($, h)
   expect(one(h, { kind: 'stat' })).toEqual(expect.objectContaining({ ok: '1', ftype: 'file', size: '5852', age: '2100' }))
@@ -371,7 +372,7 @@ test('t12 a refused compact call is retried at the next main-agent answer turn e
   expect(lines(h, { kind: 'timer', what: 'compact', at: 'set' })).toHaveLength(2)
   await h.clock.advance(1_000)
   expect(h.compacts).toHaveLength(2)
-  expect(h.toasts()).toEqual(['Auto-compacted 200000 -> 20000'])
+  expect(h.toasts()).toEqual(['Auto-compacted 250000 -> 20000'])
 })
 
 test('t13 held in the wait before the compact call (design item 9)', async ($, on) => {
@@ -395,7 +396,7 @@ test('t13 held in the wait before the compact call (design item 9)', async ($, o
     'submit:ask',
     'toast:Held until after compaction: during the check',
     'toast:Held until after compaction: during the wait',
-    'toast:Auto-compacted 200000 -> 20000',
+    'toast:Auto-compacted 250000 -> 20000',
     'submit:user:during the check\n\nduring the wait',
   ])
 })
@@ -416,7 +417,7 @@ test('t14 not held while compact pending (design item 9)', async ($, on) => {
   expect(h.plain().filter(x => x.startsWith('toast:') || x.startsWith('submit:'))).toEqual([
     'submit:ask',
     'submit:composer:during the call',
-    'toast:Auto-compacted 200000 -> 20000',
+    'toast:Auto-compacted 250000 -> 20000',
   ])
 })
 
@@ -461,7 +462,7 @@ test('t16 session.end with another reason changes nothing (ref 1.14)', async ($,
   await $.session.end({ reason: 'other', sessionId: 's1', resume: { id: 's1' } })
   expect(h.plain().slice(before)).toEqual([])
   await toCompaction($, h)
-  expect(h.plain().slice(-2)).toEqual(['toast:Auto-compacted 200000 -> 20000', 'submit:user:kept'])
+  expect(h.plain().slice(-2)).toEqual(['toast:Auto-compacted 250000 -> 20000', 'submit:user:kept'])
 })
 
 test('t17 non-interactive session: no ask, banner, toast or event line (docs/deviations.md entry 13)', async ($, on) => {
