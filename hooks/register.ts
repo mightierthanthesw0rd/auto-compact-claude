@@ -25,6 +25,8 @@ let current: State = initialState()
 let timers: Timer[] = []
 // The folder of the last verified handoff, for the pointer line in the compact instructions (R13).
 let handoffDir: string | null = null
+// False after a session.start that says no person is at the prompt (-p, SDK): every hook then passes through (docs/deviations.md).
+let interactive = true
 
 function dirname(path: string): string {
   const cut = path.lastIndexOf('/')
@@ -287,8 +289,16 @@ export const register: Register = (on, options) => {
   current = initialState()
   timers = []
   handoffDir = null
+  interactive = true
+
+  // Fires before the first prompt, and again on each fresh load of the module.
+  on('session.start', ($, e, next) => {
+    interactive = e.isInteractive
+    return next(e)
+  })
 
   on('turn.complete', async ($, e, next) => {
+    if (!interactive) return next(e)
     try {
       const usage = await $.session.usage()
       await dispatch($, {
@@ -306,6 +316,7 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', async ($, e, next) => {
+    if (!interactive) return next(e)
     try {
       await dispatch($, { type: 'turn.start', isMainAgent: e.agentId === undefined, text: e.text, turnId: e.turnId })
     } catch (err) {
@@ -318,6 +329,7 @@ export const register: Register = (on, options) => {
   // (dropped here, replayed when the run ends).
   // Decision 38: the held text is then taken out of the prompt box if it is still there.
   on('prompt.submit', async ($, e, next) => {
+    if (!interactive) return next(e)
     if (await screenPrompt($, e)) {
       clearHeldLater($, e.text)
       return { drop: HOLD_REASON }
@@ -326,6 +338,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
+    if (!interactive) return next(e)
     try {
       // After a /clear or a resume the process goes on under another session: start fresh.
       if (e.reason === 'clear' || e.reason === 'resume') {
@@ -338,11 +351,12 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: COMMANDS.now }, ($, e) => runNow($, e.args))
-  on('command.run', { command: COMMANDS.pause }, $ => runPause($))
+  on('command.run', { command: COMMANDS.now }, ($, e, next) => (interactive ? runNow($, e.args) : next(e)))
+  on('command.run', { command: COMMANDS.pause }, ($, e, next) => (interactive ? runPause($) : next(e)))
 
   // The band above the prompt: the banner, then one row per memory notice (spec 4.15, route b).
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (!interactive) return next(e)
     const banner = await read($, bannerAtom)
     const notices = await read($, noticesAtom)
     if (e.props.hasSurvey || (banner === null && notices.length === 0)) return next(e)

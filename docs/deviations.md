@@ -87,3 +87,10 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
 - **Chosen**: The tree is kept in `band`. The hook returns `band` when it is a non-null object, which narrows it to `RenderElement` with no cast. Otherwise it returns `next(e)`, which draws the host's own band.
 - **Why**: This is the smallest change that gives the host the type it asks for. If `h` ever returns nothing or a bare string, the plugin draws nothing of its own instead of handing the host an invalid tree.
 - **Ruled by**: controller, under the author's 2026-11-29 rule.
+
+## 13. The plugin does nothing in a non-interactive session
+
+- **Sources said**: Ref L406 says the plugin does not load in `claude -p`, and the design assumes it. On 2.1.332 it does load under `-p`, and its hooks run (`docs/host-facts.md` row 2).
+- **Chosen**: `register.ts` adds a `session.start` hook that stores `e.isInteractive`. When that is false, every other hook in the module returns `next(e)` at once: `turn.complete`, `turn.start`, `prompt.submit`, `session.end`, both `command.run` hooks and `ui.render`. So there are no reducer events, state writes, banner, ask or compaction. Until a `session.start` is seen the plugin is active, and `register` resets it to active on each load. No option was added.
+- **Why**: The intended outcome is the original's: no auto-compaction in `-p` or SDK sessions, where no one sees the banner and `$.prompt.read()` returns `''`. By the host types, `session.start` fires before the first prompt, and the first one is awaited. It fires again on each fresh load of the module, so a reload sets the flag again. `isInteractive` is "false for a `-p` run or the SDK". The SessionStart command hook (`inject-hook.mjs`) is outside the module and is not gated. It only acts if the transcript holds a `HANDOFF-READY` line, which the gated plugin never asks for.
+- **Ruled by**: controller, under the author's 2026-11-29 rule.
