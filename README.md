@@ -15,7 +15,7 @@ claude plugin install auto-compact@auto-compact-claude
 
 Use the path to your clone in place of `/path/to/auto-compact-claude`.
 
-The installed plugin reads its hooks and skill from the clone, not from a copy: a new session uses whatever the clone holds at that moment, including after a branch switch.
+The installed plugin runs from the clone, not from a copy: a new session uses whatever the clone holds at that moment, including after a branch switch. `claude plugin update` is not needed after a change.
 
 ## Uninstall
 
