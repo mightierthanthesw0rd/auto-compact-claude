@@ -52,7 +52,7 @@ Then these blocks, in this order, omitting any that are empty:
 | Git/Head | Live-checked, otherwise `[unverified]`. |
 | Running | Agents, worktrees, ports, awaited peer sessions. Each agent entry lists the agent's ID and its output-file path. The handoff is a file, not a reply to the user, so include them. |
 | Awaiting User | Items with stable bold titles. The pending question verbatim. |
-| Decisions Locked | One line each plus a pointer. If unsure a decision was final, put it under Open Questions. |
+| Decisions Locked | One line each plus a pointer. Only what the user decided or approved. A proposal of your own that the user has not answered goes under Awaiting User; if unsure a decision was final, put it under Open Questions. |
 | Deferred | Item plus trigger. |
 | Gotchas | Symptom plus guard. A fact already recorded in a project file is referenced by file and section, not copied. |
 | Procedures | Anything this session will have to run again (a command, an agent spawn, a test run) with its exact settings, or a pointer to the file that holds them. |
