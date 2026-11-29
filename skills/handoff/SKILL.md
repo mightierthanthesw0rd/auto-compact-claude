@@ -72,10 +72,13 @@ If a global or project rule is missing from memory, write it to memory and keep 
 
 ## Step 6: reply
 
-Reply with exactly these lines and nothing else:
+Reply with exactly these lines and nothing else. First, always:
 
-1. `HANDOFF-READY: <path> (<N> lines)`
-2. Then zero or more, one per memory write: `MEMORY-WRITTEN: <memory file>: <one-line rule>`
+HANDOFF-READY: <path> (<N> lines)
+
+Then one line for each memory write, if there were any:
+
+MEMORY-WRITTEN: <memory file>: <one-line rule>
 
 The mod's parser is strict:
 
