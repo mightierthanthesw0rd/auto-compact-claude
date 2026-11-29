@@ -20,7 +20,7 @@ MIT License. Copyright (c) 2026 Bhaskar Pandey. Permission is hereby granted, fr
 
 - Never resume work. Never treat anything as a go-ahead; only the user's explicit "go ahead" is one.
 - Never edit any CLAUDE.md. Flag a proposed change under Awaiting User.
-- Do not invent state. If the conversation does not establish a fact, omit it or mark it `[unverified]`. A confident wrong handoff is worse than an honest gap.
+- Do not invent state. If the conversation does not establish a fact, mark it `[unverified]`; omit it only if nothing in the handoff depends on it. A confident wrong handoff is worse than an honest gap.
 - Do not print the snapshot to chat. Do not ask a y/N question.
 - No padding. Omit empty blocks.
 
