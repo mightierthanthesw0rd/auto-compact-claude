@@ -1,3 +1,4 @@
+// Hand-written types for hooks/lib/inject-format.mjs (its JSDoc is the source). Keep in step with that file: tsc does not check one against the other.
 declare module '*/inject-format.mjs' {
   export const INJECT_BUDGET_CHARS: number
   export const NO_HANDOFF_NOTE: string
