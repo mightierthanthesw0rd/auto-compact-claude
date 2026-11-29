@@ -213,6 +213,7 @@ test('t03 message typed over the ask turn is held and replayed (ref 2.5 hook 4; 
 })
 
 test('t04 a throwing debug log call changes no state and no counter (design item 10)', async ($, on) => {
+  // The kit skips a failing ui.log hook, so the plugin's debug() try/catch is unreachable here; this proves only that a failing debug sink changes no state or counter.
   const h = host(on, { debugThrows: true })
   await toAskTurn($, h)
   await toCompaction($, h)
@@ -382,6 +383,7 @@ test('t13 held in the wait before the compact call (design item 9)', async ($, o
   await h.clock.settle()
   // Step verifying: the file check is still out. No turn is running, so no turnId.
   expect(await typed($, 'during the check')).toEqual({ drop: HOLD_REASON })
+  one(h, { ev: 'prompt.submit', step: 'verifying', held: '1' })
   statDone(file(5852, T0))
   await ended
   await h.clock.settle()
