@@ -80,3 +80,10 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
 - **Chosen**: Each read gets `?? ''`.
 - **Why**: Behaviour does not change. A regex that matched has every one of these groups set, because `(.+)` and `(\d+)` cannot match empty. `split` always returns at least one item. An empty or missing first line fails `/^The .+ plugin sent a message:$/` either way: `test('')` is false, as `test(undefined)` was. The copy of the marker rule in `inject-format.mjs` is plain JavaScript, is not type-checked, and is unchanged.
 - **Ruled by**: controller, under the author's 2026-11-29 rule.
+
+## 12. The band hook narrows the result of `h`
+
+- **Sources said**: Recovered `register.ts` (the `ui.render` `AbovePrompt` hook) returns `h(Box, { flexDirection: 'column' }, ...rows)` directly. On 2.1.332 the host's global `h` is typed to return `RenderNode | null | undefined`, where `RenderNode` is `RenderElement | string`, and a `ui.render` hook must return `RenderElement` (host-facts finding F2).
+- **Chosen**: The tree is kept in `band`. The hook returns `band` when it is a non-null object, which narrows it to `RenderElement` with no cast. Otherwise it returns `next(e)`, which draws the host's own band.
+- **Why**: This is the smallest change that gives the host the type it asks for. If `h` ever returns nothing or a bare string, the plugin draws nothing of its own instead of handing the host an invalid tree.
+- **Ruled by**: controller, under the author's 2026-11-29 rule.

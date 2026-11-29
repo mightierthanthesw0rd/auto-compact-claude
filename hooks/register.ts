@@ -351,6 +351,8 @@ export const register: Register = (on, options) => {
     const rows: unknown[] = []
     if (banner !== null) rows.push(h(Text, { color: 'warning' }, banner))
     for (const n of notices) rows.push(h(Text, { color: 'success' }, `Memory written: ${n.file}: ${n.rule}`))
-    return h(Box, { flexDirection: 'column' }, ...rows)
+    // The host types `h` as RenderNode | null | undefined; only an element tree is a valid render result.
+    const band = h(Box, { flexDirection: 'column' }, ...rows)
+    return band !== null && typeof band === 'object' ? band : next(e)
   })
 }
