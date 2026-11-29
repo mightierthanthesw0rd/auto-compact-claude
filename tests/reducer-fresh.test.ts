@@ -21,7 +21,7 @@ const FALLBACK_FAIL = (why: string) => toast(`Forced handoff failed twice; not c
 const PAUSED_TOAST = (why: string) =>
   toast(`Auto-compact paused: the forced handoff failed in 3 runs in a row (${why}). Run /auto-compact:pause to resume.`)
 // settle clears these
-const cleared = { mode: null, askAttempts: 0, noMarkerTurns: 0, compact: 'idle', rejections: 0, tokensAtAsk: null, returnToPaused: false, runStartMs: null, fallbackCheck: false }
+const cleared = { mode: null, askAttempts: 0, noMarkerTurns: 0, compact: 'idle', rejections: 0, tokensAtAsk: null, returnToPaused: false, runStartMs: null, fallbackCheck: false, runHandoffPath: null }
 
 const check = (ok: boolean, mtimeMs: number | undefined, path = P, nowMs = START + 9000): Event =>
   mtimeMs === undefined ? { type: 'handoff.check', path, ok, nowMs } : { type: 'handoff.check', path, ok, nowMs, mtimeMs }
@@ -208,4 +208,50 @@ test('HANDOFF-READY while ASKING keeps the ask\'s reference, not the turn start 
   s = reduce(s, end(200000, { answer: READY }), CFG).state
   expect(s.runStartMs).toBe(START)
   expect(reduce(s, check(true, START + 1000), CFG).state.compact).toBe('scheduled')
+})
+
+// ---------- Follow-up ruling: the fallback also re-checks the path named in this run ----------
+const firstForcedRun = (): State =>
+  reduce(at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000 }), { type: 'countdown.done', nowMs: START }, CFG).state
+test('a valid HANDOFF-READY path is remembered for the run, even before its check (follow-up ruling)', () => {
+  const s = reduce(firstForcedRun(), end(320000, { answer: READY }), CFG).state
+  expect(s.runHandoffPath).toBe(P)
+})
+test('a bad HANDOFF-READY path is not remembered (follow-up ruling)', () => {
+  const s = reduce(firstForcedRun(), end(320000, { answer: 'HANDOFF-READY: /private/tmp/x/handoff.md (3 lines)' }), CFG).state
+  expect(s).toMatchObject({ phase: 'ASKING', askAttempts: 2, runHandoffPath: null })
+})
+test('first forced run: attempt 1 names a valid path whose file is missing, attempt 2 writes it with no marker: the fallback re-check passes and compacts (follow-up ruling)', () => {
+  let s = reduce(firstForcedRun(), end(320000, { answer: READY }), CFG).state
+  expect(s.lastGoodHandoff).toBeNull()
+  const r1 = reduce(s, check(false, undefined), CFG)
+  expect(kinds(r1.effects)).toEqual(['submitAsk'])
+  expect(r1.state.runHandoffPath).toBe(P)
+  s = reduce(r1.state, end(320000), CFG).state
+  const r2 = reduce(s, end(320000), CFG)
+  expect(r2.state).toMatchObject({ phase: 'COMPACTING', compact: 'verifying', fallbackCheck: true })
+  expect(r2.effects).toEqual([{ type: 'verifyHandoff', path: P }])
+  const r3 = reduce(r2.state, check(true, START + 40_000), CFG)
+  expect(r3.state).toMatchObject({ phase: 'COMPACTING', compact: 'scheduled', lastGoodHandoff: P })
+  expect(r3.effects).toEqual([FALLBACK_OK(P), { type: 'rememberHandoff', path: P }, SCHEDULE])
+})
+test('first forced run, same, but the file attempt 2 leaves is stale: BACKOFF, no compaction, no third attempt (follow-up ruling)', () => {
+  let s = reduce(firstForcedRun(), end(320000, { answer: READY }), CFG).state
+  s = reduce(s, check(false, undefined), CFG).state
+  s = reduce(reduce(s, end(320000), CFG).state, end(320000), CFG).state
+  const r = reduce(s, check(true, START - 1, P, 9000), CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', compactFailures: 1, ...cleared })
+  expect(r.effects).toEqual([CLEAR_BANNER, FALLBACK_FAIL(STALE(P))])
+  noAsk(r.effects)
+})
+test('the path named in this run is preferred over lastGoodHandoff (follow-up ruling)', () => {
+  let s = reduce({ ...firstForcedRun(), lastGoodHandoff: OLD }, end(320000, { answer: READY }), CFG).state
+  s = reduce(s, check(false, undefined), CFG).state
+  const r = reduce(reduce(s, end(320000), CFG).state, end(320000), CFG)
+  expect(r.effects).toEqual([{ type: 'verifyHandoff', path: P }])
+})
+test('the remembered path is cleared when the run ends (follow-up ruling)', () => {
+  const s = reduce(firstForcedRun(), end(320000, { answer: READY }), CFG).state
+  const r = reduce({ ...s, mode: 'normal' }, check(false, undefined), CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', runHandoffPath: null })
 })

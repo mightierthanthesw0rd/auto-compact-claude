@@ -24,6 +24,7 @@ export type State = {
   runStartMs: number | null     // the run's start: a handoff must be modified at or after it (docs/deviations.md entry 18)
   turnStartMs: number | null    // the clock at the latest main-agent turn start (a handoff run by hand is checked against it)
   fallbackCheck: boolean        // the file check out now is the forced fallback's: a failure ends the run (entry 18)
+  runHandoffPath: string | null // the last valid handoff path a HANDOFF-READY named in this run, checked or not (entry 18)
 }
 export type Event =
   | { type: 'turn.complete'; nowMs: number; isMainAgent: boolean; reason: 'answer' | 'aborted' | 'refusal' | 'error'; tokens?: number; answer: string }
@@ -85,6 +86,7 @@ export function initialState(): State {
     runStartMs: null,
     turnStartMs: null,
     fallbackCheck: false,
+    runHandoffPath: null,
   }
 }
 
@@ -262,6 +264,8 @@ function onHandoffReady(state: State, path: string, nowMs: number, cfg: Config):
       // Entry 18: with an ask out, the file must be newer than the ask; with none (the skill was run by
       // hand), newer than the start of the turn that ran it. No turn start seen: null, and the check fails.
       runStartMs: state.phase === 'ASKING' ? state.runStartMs : state.turnStartMs,
+      // Remembered even if its check then fails: the forced fallback re-checks it (entry 18).
+      runHandoffPath: path,
     },
     effects,
   }
@@ -330,7 +334,7 @@ type SettleOpts = {
 // marker-less turn, a bad path, a failed check, a handler error, pause and reset.
 // - The effective target is PAUSED when returnToPaused is set (spec 4.16); the flag is cleared.
 // - It clears the run: mode, focus, askAttempts, noMarkerTurns, compact, rejections, tokensAtAsk,
-//   runStartMs and fallbackCheck. `failures` and `compactFailures` survive.
+//   runStartMs, fallbackCheck and runHandoffPath. `failures` and `compactFailures` survive.
 // - BACKOFF starts a backoff at nowMs; WATCH and PAUSED clear it.
 // - Lead effects: cancelTimers when leaving COUNTDOWN, banner null when leaving ASKING, COUNTDOWN or
 //   COMPACTING (both always with clearUi), then the case's own effects.
@@ -354,6 +358,7 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
     returnToPaused: false,
     runStartMs: null,
     fallbackCheck: false,
+    runHandoffPath: null,
     backoff: phase === 'BACKOFF' ? { sinceMs: opts.nowMs ?? 0, turns: 0 } : null,
   }
   if (opts.compacted) next.guard = { baseline: null }
@@ -390,9 +395,10 @@ function askEffect(mode: Mode, focus: string | undefined, tokens: number | null,
 // A failed forced attempt (spec 8): a failed handoff check, a bad HANDOFF-READY path, or the second
 // marker-less turn end. The first failure re-asks (attempt 2; the compacting banner is still up; the
 // run's start, runStartMs, is kept). The second is the forced fallback (docs/deviations.md entry 18):
-// the session's known handoff path is checked again by the same rule, so the run compacts only on a
-// file written during this run (the model wrote it but botched the marker). With no known path the run
-// ends at once (fallbackFailed). The re-ask releases the held prompts (decision 35); the fallback's
+// a known handoff path is checked again by the same rule, so the run compacts only on a file written
+// during this run (the model wrote it but botched the marker). The path a HANDOFF-READY named in this
+// run comes first (the newest), then the last one that passed a check. With neither the run ends at
+// once (fallbackFailed). The re-ask releases the held prompts (decision 35); the fallback's
 // check keeps them held (step verifying).
 // `cfg` is unused today; it is kept in the signature the brief specifies.
 function forcedFailure(state: State, _cfg: Config, nowMs: number): Result {
@@ -402,10 +408,11 @@ function forcedFailure(state: State, _cfg: Config, nowMs: number): Result {
       effects: [askEffect('forced', state.focus, state.tokensAtAsk, 2)],
     })
   }
-  if (state.lastGoodHandoff !== null) {
+  const path = state.runHandoffPath ?? state.lastGoodHandoff
+  if (path !== null) {
     return {
       state: { ...state, phase: 'COMPACTING', compact: 'verifying', fallbackCheck: true, rejections: 0, noMarkerTurns: 0 },
-      effects: [{ type: 'verifyHandoff', path: state.lastGoodHandoff }],
+      effects: [{ type: 'verifyHandoff', path }],
     }
   }
   return fallbackFailed(state, 'no handoff file is known for this session', nowMs)
