@@ -1,0 +1,8 @@
+{
+  "name": "auto-compact-claude",
+  "owner": { "name": "Alden Penn" },
+  "description": "Alden's Claude Code mods",
+  "plugins": [
+    { "name": "auto-compact", "source": "./", "description": "Hands-off compaction with a lean handoff snapshot" }
+  ]
+}
