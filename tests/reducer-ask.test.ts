@@ -13,13 +13,15 @@ const COMPACTING_BANNER = { type: 'banner', text: '*** Auto-compacting: messages
 const CLEAR_BANNER = { type: 'banner', text: null }
 const pathToast = (p: string) => ({ type: 'toast', text: `Handoff path rejected, not an auto-compact handoff file: ${p}` }) // ref B.4
 const NO_MARKER_LOG = { type: 'log', text: 'auto-compact: no marker after 2 turn ends; treated as not-now' } // ref 1.7.3, B.5
-const NONE_TOAST = { type: 'toast', text: 'Forced handoff failed twice and there is no good snapshot; not compacting' } // ref B.4
+// ref B.4's "no good snapshot" toast, reworded by docs/deviations.md entry 18 (the fallback now compacts only on a file written this run)
+const NONE_TOAST = { type: 'toast', text: 'Forced handoff failed twice; not compacting: no handoff file is known for this session' }
 
 const asking = (over: Partial<State> = {}) => at('ASKING', { mode: 'normal', tokensAtAsk: 200000, ...over })
 const forced = (over: Partial<State> = {}) => asking({ mode: 'forced', tokensAtAsk: 320000, askAttempts: 1, focus: 'tests', ...over })
-const verifying = (over: Partial<State> = {}) => at('COMPACTING', { mode: 'normal', compact: 'verifying', tokensAtAsk: 200000, ...over })
+const verifying = (over: Partial<State> = {}) => at('COMPACTING', { mode: 'normal', compact: 'verifying', tokensAtAsk: 200000, runStartMs: 500, ...over })
 const backoff = (over: Partial<State> = {}) => at('BACKOFF', { backoff: { sinceMs: 0, turns: 0 }, ...over })
-const check = (ok: boolean, nowMs = 1000, path = P) => ({ type: 'handoff.check', path, ok, nowMs }) as const
+// mtimeMs 1000 is after verifying()'s runStartMs 500: written during this run (docs/deviations.md entry 18)
+const check = (ok: boolean, nowMs = 1000, path = P) => ({ type: 'handoff.check', path, ok, nowMs, mtimeMs: 1000 }) as const
 const dropped = (reason = 'blocked by hook', nowMs = 7000) => ({ type: 'ask.dropped', reason, nowMs }) as const
 const reAsk = (focus: string | undefined, tokens: number) => ({ type: 'submitAsk', mode: 'forced', focus, tokens, attempt: 2 }) // ref 1.9 item 1
 // settle clears these (ref 2.6.9)
@@ -27,21 +29,21 @@ const cleared = { mode: null, askAttempts: 0, noMarkerTurns: 0, compact: 'idle',
 
 // ---------- COUNTDOWN (ref 1.7.2, 1.18) ----------
 test('forced countdown.done: askAttempts 0 -> 1, attempt 1, focus carried (ref 1.7.2)', () => {
-  const r = reduce(at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000, focus: 'f', noMarkerTurns: 1 }), { type: 'countdown.done' }, CFG)
+  const r = reduce(at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000, focus: 'f', noMarkerTurns: 1 }), { type: 'countdown.done', nowMs: 0 }, CFG)
   expect(r.state).toMatchObject({ phase: 'ASKING', mode: 'forced', askAttempts: 1, noMarkerTurns: 0 })
   expect(r.effects).toEqual([COMPACTING_BANNER, { type: 'submitAsk', mode: 'forced', focus: 'f', tokens: 320000, attempt: 1 }])
 })
 test('forced countdown.done with askAttempts 1: becomes 2, attempt 2 (ref 1.7.2)', () => {
-  const r = reduce(at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000, askAttempts: 1 }), { type: 'countdown.done' }, CFG)
+  const r = reduce(at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000, askAttempts: 1 }), { type: 'countdown.done', nowMs: 0 }, CFG)
   expect(r.state.askAttempts).toBe(2)
   expect(r.effects[1]).toMatchObject({ type: 'submitAsk', attempt: 2 })
 })
 test('forced countdown.done with askAttempts 2: held at 2 (ref 1.7.2 min(+1, 2))', () => {
-  const r = reduce(at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000, askAttempts: 2 }), { type: 'countdown.done' }, CFG)
+  const r = reduce(at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000, askAttempts: 2 }), { type: 'countdown.done', nowMs: 0 }, CFG)
   expect(r.state.askAttempts).toBe(2)
 })
 test('normal countdown.done: askAttempts unchanged, noMarkerTurns reset (ref 1.7.2)', () => {
-  const r = reduce(at('COUNTDOWN', { mode: 'normal', tokensAtAsk: 200000, noMarkerTurns: 1 }), { type: 'countdown.done' }, CFG)
+  const r = reduce(at('COUNTDOWN', { mode: 'normal', tokensAtAsk: 200000, noMarkerTurns: 1 }), { type: 'countdown.done', nowMs: 0 }, CFG)
   expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 0, noMarkerTurns: 0 })
 })
 test('COUNTDOWN valid HANDOFF-READY: cancelTimers, banner(compacting), verifyHandoff (ref 1.7.4, 1.18)', () => {
@@ -156,19 +158,19 @@ test('ASKING forced bad path: first failed attempt, re-ask attempt 2, no path to
   expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, noMarkerTurns: 0, compact: 'idle' })
   expect(r.effects).toEqual([reAsk('tests', 320000)])
 })
-test('ASKING forced bad path, 2nd failure, no snapshot: settle(BACKOFF), none toast (ref 1.9 item 3, B.4)', () => {
+test('ASKING forced bad path, 2nd failure, no known path: settle(BACKOFF), none toast (ref 1.9 item 3, B.4)', () => {
   const r = reduce(forced({ askAttempts: 2 }), end(320000, { answer: READY_BAD, nowMs: 6000 }), CFG)
   expect(r.state).toMatchObject({ phase: 'BACKOFF', backoff: { sinceMs: 6000, turns: 0 }, ...cleared })
   expect(r.effects).toEqual([CLEAR_BANNER, NONE_TOAST])
 })
-test('ASKING forced no marker, 2nd failure, last good snapshot: COMPACTING scheduled, toast, scheduleCompact (ref 1.9 item 2, B.4)', () => {
+test('ASKING forced no marker, 2nd failure, known handoff path: COMPACTING verifying, the path checked again (ref 1.9 item 2; docs/deviations.md entry 18)', () => {
   const r = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, lastGoodHandoff: OLD, rejections: 2 }), end(320000), CFG)
-  expect(r.state).toMatchObject({ phase: 'COMPACTING', compact: 'scheduled', rejections: 0 })
-  expect(r.effects).toEqual([{ type: 'toast', text: `Forced handoff failed twice; compacting with the last good snapshot: ${OLD}` }, { type: 'scheduleCompact', delayMs: 1000 }])
+  expect(r.state).toMatchObject({ phase: 'COMPACTING', compact: 'verifying', fallbackCheck: true, rejections: 0 })
+  expect(r.effects).toEqual([{ type: 'verifyHandoff', path: OLD }])
 })
 test('forced chain: countdown.done, bad path, bad path again: BACKOFF with none toast (ref 1.7.2, 1.9)', () => {
   let s = at('COUNTDOWN', { mode: 'forced', tokensAtAsk: 320000 })
-  s = reduce(s, { type: 'countdown.done' }, CFG).state
+  s = reduce(s, { type: 'countdown.done', nowMs: 0 }, CFG).state
   const r1 = reduce(s, end(320000, { answer: READY_BAD }), CFG)
   expect(r1.effects).toEqual([reAsk(undefined, 320000)])
   const r2 = reduce(r1.state, end(320000, { answer: READY_BAD }), CFG)
@@ -192,12 +194,12 @@ test('handoff.check not ok, forced, first failure: back to ASKING, re-ask attemp
   expect(r.state).toMatchObject({ phase: 'ASKING', mode: 'forced', askAttempts: 2, noMarkerTurns: 0, compact: 'idle' })
   expect(r.effects).toEqual([reAsk('f', 320000)])
 })
-test('handoff.check not ok, forced, 2nd failure with snapshot: compacting with last good (ref 1.9 item 2)', () => {
+test('handoff.check not ok, forced, 2nd failure with a known path: the fallback checks it again (ref 1.9 item 2; docs/deviations.md entry 18)', () => {
   const r = reduce(verifying({ mode: 'forced', askAttempts: 2, tokensAtAsk: 320000, lastGoodHandoff: OLD }), check(false), CFG)
-  expect(r.state).toMatchObject({ phase: 'COMPACTING', compact: 'scheduled', lastGoodHandoff: OLD })
-  expect(kinds(r.effects)).toEqual(['toast', 'scheduleCompact'])
+  expect(r.state).toMatchObject({ phase: 'COMPACTING', compact: 'verifying', fallbackCheck: true, lastGoodHandoff: OLD })
+  expect(r.effects).toEqual([{ type: 'verifyHandoff', path: OLD }])
 })
-test('handoff.check not ok, forced, 2nd failure, no snapshot: BACKOFF, none toast (ref 1.9 item 3)', () => {
+test('handoff.check not ok, forced, 2nd failure, no known path: BACKOFF, none toast (ref 1.9 item 3)', () => {
   const r = reduce(verifying({ mode: 'forced', askAttempts: 2, tokensAtAsk: 320000 }), check(false), CFG)
   expect(r.state.phase).toBe('BACKOFF'); expect(r.effects).toEqual([CLEAR_BANNER, NONE_TOAST])
 })
@@ -385,6 +387,6 @@ test('after a drop, the retry rules ask again: hard forces a countdown (ref 1.16
   expect(reduce(b, end(300000, { nowMs: 7001 }), CFG).state).toMatchObject({ phase: 'COUNTDOWN', mode: 'forced' })
 })
 test('the ask turn starting clears dropNoticed, so the next drop toasts again (ref 1.16, 1.18)', () => {
-  const s = reduce(asking({ dropNoticed: true }), { type: 'turn.start', isMainAgent: true, turnId: 'a2', text: 'The auto-compact plugin sent a message:\n[auto-compact ask]\nContext is at 200000 tokens.' }, CFG).state
+  const s = reduce(asking({ dropNoticed: true }), { type: 'turn.start', isMainAgent: true, turnId: 'a2', nowMs: 0, text: 'The auto-compact plugin sent a message:\n[auto-compact ask]\nContext is at 200000 tokens.' }, CFG).state
   expect(s.dropNoticed).toBe(false); expect(s.askTurnId).toBe('a2')
 })

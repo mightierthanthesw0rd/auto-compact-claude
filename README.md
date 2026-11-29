@@ -56,6 +56,13 @@ claude plugin disable auto-compact --scope local
 
 Run it from the repository. It overrides a user-level install: in that repository the plugin does not register, and no `load=1` line appears in the debug log. To turn it off for the current session only, use `/auto-compact:pause`.
 
+## When a handoff fails
+
+- A handoff counts only if `handoff.md` is not empty and was written during the current run: after the plugin's first ask, or, for a handoff you run yourself, after that turn began. An older file is treated as missing, so a session is never compacted on a handoff left over from an earlier run.
+- In normal mode a failed handoff backs off: the plugin asks again after `retryTurns` turn ends or `retryMinutes` minutes.
+- In forced mode a failed handoff gets one more ask. If that fails too, the plugin checks the session's handoff file once more and compacts only if that file was written during this run. Otherwise it backs off without compacting.
+- Three forced runs in a row that end without a compaction pause the plugin, with a toast that says so. Run `/auto-compact:pause` to resume.
+
 ## Known limits
 
 - A code fence must be three backticks. A `~~~` fence is not recognised.

@@ -81,7 +81,7 @@ async function fail($: Api, err: unknown): Promise<void> {
 
 async function countdownDone($: Api): Promise<void> {
   try {
-    await dispatch($, { type: 'countdown.done' })
+    await dispatch($, { type: 'countdown.done', nowMs: await $.clock.now() })
   } catch (err) {
     await fail($, err)
   }
@@ -120,7 +120,8 @@ async function compactNow($: Api): Promise<void> {
   }
 }
 
-// A rejected stat (a missing file) is not ok, not an error.
+// A rejected stat (a missing file) is not ok, not an error. The reducer decides whether the file was
+// written during this run from `mtimeMs` (docs/deviations.md entry 18); a stat without one sends none.
 async function verifyHandoff($: Api, path: string): Promise<void> {
   let ok = false
   let stat: FsStat | undefined
@@ -137,7 +138,14 @@ async function verifyHandoff($: Api, path: string): Promise<void> {
   const fields =
     stat === undefined ? { err: message(statErr) } : { ftype: stat.kind, size: stat.size, age: nowMs - stat.mtimeMs }
   debug($, formatAdapterLine(loadId, 'stat', { path, ok, ...fields }))
-  await dispatch($, { type: 'handoff.check', path, ok, nowMs })
+  const mtimeMs: unknown = stat?.mtimeMs
+  await dispatch($, {
+    type: 'handoff.check',
+    path,
+    ok,
+    nowMs,
+    ...(typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) ? { mtimeMs } : {}),
+  })
 }
 
 function submitAsk($: Api, effect: Extract<Effect, { type: 'submitAsk' }>): void {
@@ -398,7 +406,13 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (!interactive) return next(e)
     try {
-      await dispatch($, { type: 'turn.start', isMainAgent: e.agentId === undefined, text: e.text, turnId: e.turnId })
+      await dispatch($, {
+        type: 'turn.start',
+        isMainAgent: e.agentId === undefined,
+        text: e.text,
+        turnId: e.turnId,
+        nowMs: await $.clock.now(),
+      })
     } catch (err) {
       await fail($, err)
     }

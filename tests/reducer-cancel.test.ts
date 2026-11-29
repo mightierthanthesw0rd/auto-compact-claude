@@ -2,7 +2,7 @@ import { test, expect } from 'claude-code/testing'
 import { reduce } from '../hooks/lib/reducer'
 import { CFG, end, at, kinds } from './helpers'
 
-const start = (over = {}) => ({ type: 'turn.start', isMainAgent: true, text: 'hello', turnId: 't1', ...over }) as const
+const start = (over = {}) => ({ type: 'turn.start', isMainAgent: true, text: 'hello', turnId: 't1', nowMs: 0, ...over }) as const
 const cd = () => at('COUNTDOWN', { mode: 'normal', tokensAtAsk: 200000 })
 const note = { file: 'f.md', rule: 'r' }
 
@@ -45,17 +45,17 @@ test('subagent turn.start does not clear the band (ref 1.18)', () => {
 })
 test('countdown.done after the cancel is ignored (ref 1.7.2, 1.18)', () => {
   const s = reduce(cd(), start(), CFG).state
-  const r = reduce(s, { type: 'countdown.done' }, CFG)
+  const r = reduce(s, { type: 'countdown.done', nowMs: 0 }, CFG)
   expect(r.state).toEqual(s); expect(r.effects).toEqual([])
 })
 test('countdown.done in other phases is ignored (ref 1.7.2, 1.18)', () => {
   for (const p of ['WATCH', 'ASKING', 'COMPACTING', 'BACKOFF', 'PAUSED'] as const) {
-    const s = at(p); const r = reduce(s, { type: 'countdown.done' }, CFG)
+    const s = at(p); const r = reduce(s, { type: 'countdown.done', nowMs: 0 }, CFG)
     expect(r.state).toEqual(s); expect(r.effects).toEqual([])
   }
 })
 test('countdown.done in COUNTDOWN: ASKING, banner(compacting) then submitAsk attempt 1 (ref 1.7.2)', () => {
-  const r = reduce(cd(), { type: 'countdown.done' }, CFG)
+  const r = reduce(cd(), { type: 'countdown.done', nowMs: 0 }, CFG)
   expect(r.state.phase).toBe('ASKING')
   expect(r.effects).toEqual([{ type: 'banner', text: '*** Auto-compacting: messages will queue ***' }, { type: 'submitAsk', mode: 'normal', focus: undefined, tokens: 200000, attempt: 1 }])
 })

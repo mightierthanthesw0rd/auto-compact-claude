@@ -12,7 +12,7 @@ export type State = {
   guard: { baseline: number | null } | null   // loop guard; null = inactive
   tokensAtAsk: number | null    // token count seen when the ask was triggered
   failures: number              // consecutive handler errors
-  lastGoodHandoff: string | null
+  lastGoodHandoff: string | null   // the path of the last handoff that passed its check; the forced fallback re-checks it (docs/deviations.md entry 18)
   compact: 'idle' | 'verifying' | 'scheduled' | 'calling' | 'rejected'   // extended hold (docs/deviations.md)
   rejections: number            // consecutive compaction rejections in this run (R17: the third is a handler failure)
   compactFailures: number       // consecutive failed compactions (a run whose compaction was rejected 3 times); reset only by a successful compaction, resume an
@@ -21,16 +21,20 @@ export type State = {
   askTurnId: string | null      // the main-agent turn running the plugin's ask; null once it ends (decision 35)
   held: string[]                // Alden's prompts typed during the ask turn or the wait before the compact call, replayed as one when the run ends (decision 35)   // extended hold (docs/deviations.md)
   dropNoticed: boolean          // a refused ask was toasted and no ask has been delivered since: later drops only log (decision 53)
+  runStartMs: number | null     // the run's start: a handoff must be modified at or after it (docs/deviations.md entry 18)
+  turnStartMs: number | null    // the clock at the latest main-agent turn start (a handoff run by hand is checked against it)
+  fallbackCheck: boolean        // the file check out now is the forced fallback's: a failure ends the run (entry 18)
 }
 export type Event =
   | { type: 'turn.complete'; nowMs: number; isMainAgent: boolean; reason: 'answer' | 'aborted' | 'refusal' | 'error'; tokens?: number; answer: string }
-  | { type: 'countdown.done' }
-  | { type: 'handoff.check'; path: string; ok: boolean; nowMs: number }
+  | { type: 'countdown.done'; nowMs: number }
+  // ok: a non-empty file. mtimeMs: its modification time; absent when the stat failed or gave none.
+  | { type: 'handoff.check'; path: string; ok: boolean; nowMs: number; mtimeMs?: number }
   | { type: 'compact.called' }   // extended hold (docs/deviations.md)
   | { type: 'compact.result'; nowMs: number; result: { tokensBefore?: number; tokensAfter?: number } | { skip: string } | { rejected: true; message?: string } }
   | { type: 'command.now'; nowMs: number; focus?: string; tokens?: number }
   | { type: 'command.pause' }
-  | { type: 'turn.start'; isMainAgent: boolean; text: string; turnId: string }   // cancels a countdown (decision 41); clears the memory band unless it is a plugi
+  | { type: 'turn.start'; isMainAgent: boolean; text: string; turnId: string; nowMs: number }   // cancels a countdown (decision 41); clears the memory band unless it is a plugi
   | { type: 'prompt.submit'; text: string; turnId?: string; fromComposer: boolean; isCommand: boolean; hasAttachments: boolean; isMeta: boolean }   // a prompt ab
   | { type: 'ask.dropped'; reason: string; nowMs: number }   // the engine refused the ask: `$.prompt.submit` resolved `{ drop }` (decision 53)
   | { type: 'handler.error'; message: string }
@@ -78,6 +82,9 @@ export function initialState(): State {
     askTurnId: null,
     held: [],
     dropNoticed: false,
+    runStartMs: null,
+    turnStartMs: null,
+    fallbackCheck: false,
   }
 }
 
@@ -108,7 +115,7 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
     case 'turn.complete':
       return onTurnComplete(state, event, cfg)
     case 'countdown.done':
-      return onCountdownDone(state)
+      return onCountdownDone(state, event.nowMs)
     case 'handoff.check':
       return onHandoffCheck(state, event, cfg)
     case 'compact.called':   // extended hold (docs/deviations.md)
@@ -157,7 +164,8 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 // NOT-NOW marker on a handled turn end, in any phase except PAUSED. A plain turn end, or one with
 // MEMORY-WRITTEN lines alone, keeps the count, so three failed asks in a row pause (spec 8).
 // The other resets are a compaction success, resume and reset. `compactFailures` is NOT reset here
-// (decision 25): every run starts with a HANDOFF-READY, so only a successful compaction ends it.
+// (decision 25): a HANDOFF-READY does not prove the run will compact, so only a successful compaction
+// ends the streak.
 function onTurnComplete(
   state: State,
   e: Extract<Event, { type: 'turn.complete' }>,
@@ -251,6 +259,9 @@ function onHandoffReady(state: State, path: string, nowMs: number, cfg: Config):
       mode: state.mode ?? 'normal',
       noMarkerTurns: 0,
       backoff: null,
+      // Entry 18: with an ask out, the file must be newer than the ask; with none (the skill was run by
+      // hand), newer than the start of the turn that ran it. No turn start seen: null, and the check fails.
+      runStartMs: state.phase === 'ASKING' ? state.runStartMs : state.turnStartMs,
     },
     effects,
   }
@@ -299,7 +310,7 @@ function onWatchTurn(state: State, tokens: number, cfg: Config): Result {
 
 function startCountdown(state: State, mode: Mode, tokens: number, cfg: Config): Result {
   return {
-    state: { ...state, phase: 'COUNTDOWN', mode, guard: null, backoff: null, tokensAtAsk: tokens },
+    state: { ...state, phase: 'COUNTDOWN', mode, guard: null, backoff: null, tokensAtAsk: tokens, runStartMs: null },
     effects: [
       { type: 'banner', text: bannerCountdown(cfg.countdownSeconds) },
       { type: 'startCountdown', ms: cfg.countdownSeconds * 1000 },
@@ -318,8 +329,8 @@ type SettleOpts = {
 // The one place a run ends (R10, R11): compaction success or skip, a not-now, the second
 // marker-less turn, a bad path, a failed check, a handler error, pause and reset.
 // - The effective target is PAUSED when returnToPaused is set (spec 4.16); the flag is cleared.
-// - It clears the run: mode, focus, askAttempts, noMarkerTurns, compact, rejections and tokensAtAsk.
-//   `failures` survives.
+// - It clears the run: mode, focus, askAttempts, noMarkerTurns, compact, rejections, tokensAtAsk,
+//   runStartMs and fallbackCheck. `failures` and `compactFailures` survive.
 // - BACKOFF starts a backoff at nowMs; WATCH and PAUSED clear it.
 // - Lead effects: cancelTimers when leaving COUNTDOWN, banner null when leaving ASKING, COUNTDOWN or
 //   COMPACTING (both always with clearUi), then the case's own effects.
@@ -341,6 +352,8 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
     rejections: 0,
     tokensAtAsk: null,
     returnToPaused: false,
+    runStartMs: null,
+    fallbackCheck: false,
     backoff: phase === 'BACKOFF' ? { sinceMs: opts.nowMs ?? 0, turns: 0 } : null,
   }
   if (opts.compacted) next.guard = { baseline: null }
@@ -375,9 +388,12 @@ function askEffect(mode: Mode, focus: string | undefined, tokens: number | null,
 }
 
 // A failed forced attempt (spec 8): a failed handoff check, a bad HANDOFF-READY path, or the second
-// marker-less turn end. The first failure re-asks (attempt 2; the compacting banner is still up).
-// The second compacts with the last good snapshot, or, with none, ends the run in BACKOFF.
-// The re-ask releases the held prompts (decision 35); compacting with the last good snapshot keeps them.
+// marker-less turn end. The first failure re-asks (attempt 2; the compacting banner is still up; the
+// run's start, runStartMs, is kept). The second is the forced fallback (docs/deviations.md entry 18):
+// the session's known handoff path is checked again by the same rule, so the run compacts only on a
+// file written during this run (the model wrote it but botched the marker). With no known path the run
+// ends at once (fallbackFailed). The re-ask releases the held prompts (decision 35); the fallback's
+// check keeps them held (step verifying).
 // `cfg` is unused today; it is kept in the signature the brief specifies.
 function forcedFailure(state: State, _cfg: Config, nowMs: number): Result {
   if (state.askAttempts < 2) {
@@ -388,31 +404,46 @@ function forcedFailure(state: State, _cfg: Config, nowMs: number): Result {
   }
   if (state.lastGoodHandoff !== null) {
     return {
-      state: { ...state, phase: 'COMPACTING', compact: 'scheduled', rejections: 0, noMarkerTurns: 0 },
-      effects: [
-        {
-          type: 'toast',
-          text: `Forced handoff failed twice; compacting with the last good snapshot: ${state.lastGoodHandoff}`,
-        },
-        { type: 'scheduleCompact', delayMs: COMPACT_DELAY_MS },
-      ],
+      state: { ...state, phase: 'COMPACTING', compact: 'verifying', fallbackCheck: true, rejections: 0, noMarkerTurns: 0 },
+      effects: [{ type: 'verifyHandoff', path: state.lastGoodHandoff }],
     }
   }
-  return settle(state, 'BACKOFF', {
+  return fallbackFailed(state, 'no handoff file is known for this session', nowMs)
+}
+
+// The forced fallback found no handoff written during this run: the run ends with no compaction, and
+// never loops back into forcedFailure. It counts as a failed compaction run (docs/deviations.md entry 19):
+// the third in a row (with runs whose compaction was rejected 3 times) pauses, as /auto-compact:pause
+// does. Held at 3, as in onCompactResult.
+function fallbackFailed(state: State, why: string, nowMs: number): Result {
+  const compactFailures = Math.min(state.compactFailures + 1, 3)
+  const counted: State = { ...state, compactFailures }
+  if (compactFailures >= 3) {
+    return settle(counted, 'PAUSED', {
+      clearUi: true,
+      effects: [{
+        type: 'toast',
+        text: `Auto-compact paused: the forced handoff failed in 3 runs in a row (${why}). Run /auto-compact:pause to resume.`,
+      }],
+    })
+  }
+  return settle(counted, 'BACKOFF', {
     nowMs,
-    effects: [{ type: 'toast', text: 'Forced handoff failed twice and there is no good snapshot; not compacting' }],
+    effects: [{ type: 'toast', text: `Forced handoff failed twice; not compacting: ${why}` }],
   })
 }
 
-function onCountdownDone(state: State): Result {
+function onCountdownDone(state: State, nowMs: number): Result {
   if (state.phase !== 'COUNTDOWN') return { state, effects: [] }
   const mode: Mode = state.mode ?? 'normal'
   const askAttempts = mode === 'forced' ? Math.min(state.askAttempts + 1, 2) : state.askAttempts
   // A forced countdown normally starts with askAttempts 0, so this is attempt 1; the forced re-ask
   // itself is sent by forcedFailure without a countdown.
   const attempt: 1 | 2 = mode === 'forced' && askAttempts >= 2 ? 2 : 1
+  // The run starts with its first ask (docs/deviations.md entry 18).
+  const runStartMs = attempt === 1 || state.runStartMs === null ? nowMs : state.runStartMs
   return {
-    state: { ...state, phase: 'ASKING', mode, askAttempts, noMarkerTurns: 0 },
+    state: { ...state, phase: 'ASKING', mode, askAttempts, noMarkerTurns: 0, runStartMs },
     effects: [{ type: 'banner', text: BANNER_COMPACTING }, askEffect(mode, state.focus, state.tokensAtAsk, attempt)],
   }
 }
@@ -423,18 +454,28 @@ function onCompactCalled(state: State): Result {
   return { state: { ...state, compact: 'calling' }, effects: [] }
 }
 
+// The check passes on a non-empty file modified at or after the run's start (docs/deviations.md
+// entry 18); with no start or no mtimeMs it fails. A failure in the forced fallback's own check ends the
+// run (fallbackFailed); otherwise forced mode counts a failed attempt, and normal mode backs off.
 function onHandoffCheck(state: State, e: Extract<Event, { type: 'handoff.check' }>, cfg: Config): Result {
   if (state.phase !== 'COMPACTING' || state.compact !== 'verifying') return { state, effects: [] }
-  if (!e.ok) {
+  const fresh = e.mtimeMs !== undefined && state.runStartMs !== null && e.mtimeMs >= state.runStartMs
+  const problem = !e.ok ? 'missing or empty' : !fresh ? 'not written during this run' : null
+  if (problem !== null) {
+    if (state.fallbackCheck) return fallbackFailed(state, `handoff file ${problem}: ${e.path}`, e.nowMs)
     if (state.mode === 'forced') return forcedFailure(state, cfg, e.nowMs)
     return settle(state, 'BACKOFF', {
       nowMs: e.nowMs,
-      effects: [{ type: 'toast', text: `Handoff file missing or empty: ${e.path}` }],
+      effects: [{ type: 'toast', text: `Handoff file ${problem}: ${e.path}` }],
     })
   }
+  const lead: Effect[] = state.fallbackCheck
+    ? [{ type: 'toast', text: `Forced handoff failed twice; compacting with the handoff written during this run: ${e.path}` }]
+    : []
   return {
     state: { ...state, compact: 'scheduled', lastGoodHandoff: e.path },
     effects: [
+      ...lead,
       { type: 'rememberHandoff', path: e.path },
       { type: 'scheduleCompact', delayMs: COMPACT_DELAY_MS },
     ],
@@ -467,15 +508,17 @@ function isPluginMessage(text: string): boolean {
 // The ask's turn start records its turn id (decision 35). Alden's next message clears the memory band
 // (spec 4.15); a plugin's message (our own ask included) does not. A replayed held prompt is sent
 // as Alden's own (asUser), so it arrives bare and counts as his message.
+// Every main-agent turn start records its time, turnStartMs: a handoff run by hand in that turn is
+// checked against it (docs/deviations.md entry 18).
 function onTurnStart(state: State, e: Extract<Event, { type: 'turn.start' }>): Result {
   if (!e.isMainAgent) return { state, effects: [] }
   const cancelled = state.phase === 'COUNTDOWN' ? settle(state, 'WATCH') : { state, effects: [] as Effect[] }
-  const base = cancelled.state
+  const base: State = { ...cancelled.state, turnStartMs: e.nowMs }
   if (isOwnAsk(e.text)) {
     // The ask was delivered: a later refusal is news again (decision 53).
     return { state: { ...base, askTurnId: e.turnId, dropNoticed: false }, effects: cancelled.effects }
   }
-  if (isPluginMessage(e.text) || base.memoryNotices.length === 0) return cancelled
+  if (isPluginMessage(e.text) || base.memoryNotices.length === 0) return { state: base, effects: cancelled.effects }
   return {
     state: { ...base, memoryNotices: [] },
     effects: [...cancelled.effects, { type: 'memoryBand', notices: [] }],
@@ -505,7 +548,7 @@ function onPromptSubmit(state: State, e: Extract<Event, { type: 'prompt.submit' 
 // itself) is stale and changes nothing. The run settles to BACKOFF as after a not-now, so the usual
 // retry rules ask again and the hard threshold still forces one; settle also honours returnToPaused,
 // clears the banner and clears askAttempts. It is not a handler error (`failures` is untouched) and
-// not a failed forced attempt (no forcedFailure, no compaction with the last good handoff). The log
+// not a failed forced attempt (no forcedFailure, no forced fallback). The log
 // line is always written; the toast only for the first drop since an ask was delivered.
 function onAskDropped(state: State, e: Extract<Event, { type: 'ask.dropped' }>): Result {
   if (state.phase !== 'ASKING' || state.askTurnId !== null) return { state, effects: [] }
@@ -570,6 +613,8 @@ function onNow(state: State, e: Extract<Event, { type: 'command.now' }>): Result
     backoff: null,
     guard: null,
     returnToPaused: fromPaused,
+    runStartMs: e.nowMs,   // the run starts with this ask (docs/deviations.md entry 18)
+    fallbackCheck: false,
   }
   if (e.focus !== undefined) next.focus = e.focus
   return {

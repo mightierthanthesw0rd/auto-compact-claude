@@ -50,7 +50,7 @@ test('near-miss flag', () => {
 test('handler.error and ignored events', () => {
   const err = formatEventLine('7f3a', st(), { type: 'handler.error', message: 'boom' }, st(), [])
   expect(err).toContain('err="boom" fx=-')
-  const ign = formatEventLine('7f3a', st(), { type: 'countdown.done' }, st(), [])
+  const ign = formatEventLine('7f3a', st(), { type: 'countdown.done', nowMs: 0 }, st(), [])
   expect(ign).toContain('ph=WATCH>WATCH')
   expect(ign).toContain(' fx=-')
 })
@@ -101,7 +101,7 @@ test('one row per remaining event type', () => {
     [{ type: 'compact.called' }, { phase: 'COMPACTING' }, { phase: 'COMPACTING', compact: 'calling' }, [], 'COMPACTING>COMPACTING'],
     [{ type: 'compact.result', nowMs: 1, result: { tokensBefore: 5, tokensAfter: 2 } }, { phase: 'COMPACTING' }, { phase: 'WATCH' }, [{ type: 'rememberHandoff', path: PATH }, { type: 'banner', text: null }], 'COMPACTING>WATCH'],
     [{ type: 'command.pause' }, { phase: 'WATCH' }, { phase: 'PAUSED' }, [{ type: 'cancelTimers' }], 'WATCH>PAUSED'],
-    [{ type: 'turn.start', isMainAgent: true, text: 'SECRET', turnId: 't' }, { phase: 'COUNTDOWN' }, { phase: 'WATCH' }, [{ type: 'cancelTimers' }], 'COUNTDOWN>WATCH'],
+    [{ type: 'turn.start', isMainAgent: true, text: 'SECRET', turnId: 't', nowMs: 0 }, { phase: 'COUNTDOWN' }, { phase: 'WATCH' }, [{ type: 'cancelTimers' }], 'COUNTDOWN>WATCH'],
     [{ type: 'prompt.submit', text: 'SECRET', fromComposer: true, isCommand: false, hasAttachments: false, isMeta: false }, { phase: 'ASKING' }, { phase: 'ASKING', held: ['SECRET'] }, [{ type: 'holdPrompt' }], 'ASKING>ASKING'],
     [{ type: 'ask.dropped', reason: 'r', nowMs: 1 }, { phase: 'ASKING' }, { phase: 'WATCH' }, [], 'ASKING>WATCH'],
     [{ type: 'reset' }, { phase: 'PAUSED' }, { phase: 'WATCH' }, [], 'PAUSED>WATCH'],

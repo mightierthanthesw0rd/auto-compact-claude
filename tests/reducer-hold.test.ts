@@ -19,12 +19,13 @@ const HOLD_TOAST = (t: string) => toast(`Held until after compaction: ${t}`)  //
 const DISCARD = (t: string) => toast(`Held message discarded (session changed): ${t}`) // ref 1.10 Discard, B.4
 const reAsk = (focus: string | undefined, tokens: number) => ({ type: 'submitAsk', mode: 'forced', focus, tokens, attempt: 2 }) // ref 1.9 item 1
 
-const askStart = (turnId = 'a1', text = ASK_TEXT, isMainAgent = true): Event => ({ type: 'turn.start', isMainAgent, text, turnId })
+const askStart = (turnId = 'a1', text = ASK_TEXT, isMainAgent = true): Event => ({ type: 'turn.start', isMainAgent, text, turnId, nowMs: 0 })
 // A message typed with no turn running carries no turnId (ref 1.10; task brief step 2 gives this exact shape).
 const submit = (text: string, over: Partial<Extract<Event, { type: 'prompt.submit' }>> = {}): Event =>
   ({ type: 'prompt.submit', text, turnId: undefined, fromComposer: true, isCommand: false, hasAttachments: false, isMeta: false, ...over })
 const overAsk = (text: string, turnId = 'a1') => submit(text, { turnId })
-const check = (ok: boolean, nowMs = 1000): Event => ({ type: 'handoff.check', path: P, ok, nowMs })
+// mtimeMs 1000 is after the fixtures' runStartMs 500: written during this run (docs/deviations.md entry 18)
+const check = (ok: boolean, nowMs = 1000, path = P): Event => ({ type: 'handoff.check', path, ok, nowMs, mtimeMs: 1000 })
 const done = (nowMs = 10000): Event => ({ type: 'compact.result', nowMs, result: { tokensBefore: 61200, tokensAfter: 9800 } })
 const skip = (): Event => ({ type: 'compact.result', nowMs: 10000, result: { skip: 'hook said no' } })
 const rejected = (message = 'turn running'): Event => ({ type: 'compact.result', nowMs: 10000, result: { rejected: true, message } })
@@ -32,10 +33,10 @@ const CALLED: Event = { type: 'compact.called' }
 const PAUSE: Event = { type: 'command.pause' }
 const RESET: Event = { type: 'reset' }
 
-const asking = (over: Partial<State> = {}) => at('ASKING', { mode: 'normal', tokensAtAsk: 200000, ...over })
+const asking = (over: Partial<State> = {}) => at('ASKING', { mode: 'normal', tokensAtAsk: 200000, runStartMs: 500, ...over })
 const forced = (over: Partial<State> = {}) => asking({ mode: 'forced', tokensAtAsk: 320000, askAttempts: 1, focus: 'tests', ...over })
 const compacting = (step: State['compact'], over: Partial<State> = {}) =>
-  at('COMPACTING', { mode: 'normal', compact: step, tokensAtAsk: 200000, ...over })
+  at('COMPACTING', { mode: 'normal', compact: step, tokensAtAsk: 200000, runStartMs: 500, ...over })
 const verifying = (over: Partial<State> = {}) => compacting('verifying', over)
 const scheduled = (over: Partial<State> = {}) => compacting('scheduled', { lastGoodHandoff: P, ...over })
 const users = (effects: Effect[]) => effects.filter(e => e.type === 'submitUser')
@@ -168,15 +169,21 @@ test('forced re-ask (attempt 2) from the 2nd marker-less turn: submitAsk then su
   expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, held: [] })
   expect(r.effects).toEqual([reAsk('tests', 320000), USER('a')])
 })
-test('forced failure, no snapshot: BACKOFF, none toast, then submitUser (ref 1.10, 1.9 item 3, B.4)', () => {
+test('forced failure, no known path: BACKOFF, none toast, then submitUser (ref 1.10, 1.9 item 3, B.4; docs/deviations.md entry 18)', () => {
   const r = reduce(forced({ askAttempts: 2, askTurnId: 'a1', held: ['a'] }), end(320000, { answer: READY_BAD }), CFG)
   expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [] })
-  expect(r.effects).toEqual([CLEAR_BANNER, toast('Forced handoff failed twice and there is no good snapshot; not compacting'), USER('a')])
+  expect(r.effects).toEqual([CLEAR_BANNER, toast('Forced handoff failed twice; not compacting: no handoff file is known for this session'), USER('a')])
 })
-test('forced fallback to the last good snapshot: COMPACTING, held stay held (ref 1.10 not released, 1.9 item 2)', () => {
+test('forced fallback re-checks the known path: COMPACTING verifying, held stay held (ref 1.10 not released, 1.9 item 2; docs/deviations.md entry 18)', () => {
   const r = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, lastGoodHandoff: OLD, held: ['a'] }), end(320000), CFG)
-  expect(r.state).toMatchObject({ phase: 'COMPACTING', compact: 'scheduled', held: ['a'] })
+  expect(r.state).toMatchObject({ phase: 'COMPACTING', compact: 'verifying', fallbackCheck: true, held: ['a'] })
   expect(users(r.effects)).toEqual([])
+})
+test('forced fallback re-check fails: BACKOFF, then submitUser last (ref 1.10; docs/deviations.md entry 18)', () => {
+  const s = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, lastGoodHandoff: OLD, held: ['a'] }), end(320000), CFG).state
+  const r = reduce(s, { type: 'handoff.check', path: OLD, ok: true, nowMs: 2000, mtimeMs: 10 }, CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [] })
+  expect(r.effects.at(-1)).toEqual(USER('a'))
 })
 test('refused ask: BACKOFF, then submitUser last (ref 1.10 "a refused ask", 1.16, 2.6.9)', () => {
   const r = reduce(asking({ held: ['a'] }), { type: 'ask.dropped', reason: 'blocked', nowMs: 7000 }, CFG)
@@ -272,12 +279,16 @@ test('held in scheduled after a passed file check (docs/deviations.md entry 6; d
   const s = reduce(verifying(), check(true), CFG).state
   expectHeld(reduce(s, submit('m'), CFG), ['m'], 'm')
 })
-test('held in scheduled reached through the forced fallback (docs/deviations.md entry 6; design item 9)', () => {
-  const s = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, lastGoodHandoff: OLD }), end(320000), CFG).state
+test('held in verifying and in scheduled reached through the forced fallback (docs/deviations.md entries 6, 18; design item 9)', () => {
+  let s = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, lastGoodHandoff: OLD }), end(320000), CFG).state
+  expect(s.compact).toBe('verifying')
+  const r1 = reduce(s, submit('m'), CFG); expectHeld(r1, ['m'], 'm')
+  s = reduce(r1.state, check(true, 1000, OLD), CFG).state
   expect(s.compact).toBe('scheduled')
-  expectHeld(reduce(s, submit('m'), CFG), ['m'], 'm')
+  expectHeld(reduce(s, submit('n'), CFG), ['m', 'n'], 'n')
 })
-for (const [name, from] of [['WATCH', at('WATCH')], ['BACKOFF', at('BACKOFF', { backoff: { sinceMs: 0, turns: 1 } })]] as const) {
+// turnStartMs 500: the turn that ran the skill started before the file was written (docs/deviations.md entry 18).
+for (const [name, from] of [['WATCH', at('WATCH', { turnStartMs: 500 })], ['BACKOFF', at('BACKOFF', { backoff: { sinceMs: 0, turns: 1 }, turnStartMs: 500 })]] as const) {
   test(`handoff run by hand accepted from ${name}: held in verifying and in scheduled (docs/deviations.md entry 6; design item 9)`, () => {
     let s = reduce(from, end(100000, { answer: READY }), CFG).state
     expect(s).toMatchObject({ phase: 'COMPACTING', compact: 'verifying' })

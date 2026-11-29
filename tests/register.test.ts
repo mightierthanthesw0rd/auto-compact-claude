@@ -23,7 +23,7 @@ type Submit = { drop: string } | Error
 
 type Opts = {
   debugThrows?: boolean
-  stat?: Stat[] // answered in order; the last repeats
+  stat?: Stat[] // answered in order; the last repeats. Default: a file written at the moment of the stat
   compact?: Compact[]
   replay?: Submit // how the stand-in answers a replay (asUser) submit
   filled?: boolean[]
@@ -84,7 +84,7 @@ function host(on: On, o: Opts = {}): Host {
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: TOKENS, window: 1_000_000 }, rateLimits: [] } }))
   on('fs.stat', async (_$, e) => {
     trace.push(`stat:${e.path}`)
-    const a = await nth(o.stat ?? [file(5852, T0)], stats++)
+    const a = await nth(o.stat ?? [file(5852, h.clock.now())], stats++)
     if (a instanceof Error) throw a
     return { value: a }
   })
@@ -270,8 +270,10 @@ test('t06 desktop cause 2: the file is empty (design item 11 cause table)', asyn
 })
 
 test('t07 desktop cause 3: the compact call is refused (design item 11 cause table)', async ($, on) => {
-  const h = host(on, { stat: [file(5852, T0 + COUNTDOWN_MS - 2_100)], compact: [new Error('a turn is running')] })
+  // The ask goes out at T0 + COUNTDOWN_MS; the file is written 900 ms later and checked 2.1 s after that (docs/deviations.md entry 18).
+  const h = host(on, { stat: [file(5852, T0 + COUNTDOWN_MS + 900)], compact: [new Error('a turn is running')] })
   await toAskTurn($, h)
+  await h.clock.advance(3_000)
   await toCompaction($, h)
   expect(one(h, { kind: 'stat' })).toEqual(expect.objectContaining({ ok: '1', ftype: 'file', size: '5852', age: '2100' }))
   one(h, { kind: 'timer', what: 'compact', at: 'set', ms: '1000' })
@@ -385,7 +387,7 @@ test('t13 held in the wait before the compact call (design item 9)', async ($, o
   // Step verifying: the file check is still out. No turn is running, so no turnId.
   expect(await typed($, 'during the check')).toEqual({ drop: HOLD_REASON })
   one(h, { ev: 'prompt.submit', step: 'verifying', held: '1' })
-  statDone(file(5852, T0))
+  statDone(file(5852, T0 + COUNTDOWN_MS))
   await ended
   await h.clock.settle()
   one(h, { ev: 'handoff.check', step: 'scheduled' })
@@ -525,4 +527,78 @@ test('t19 debug lines never carry message text (plan global constraint; design i
   expect(h.plain().filter(x => x.includes(S)).length).toBeGreaterThan(3)
   expect(h.debug().length).toBeGreaterThan(20)
   expect(h.debug().filter(l => l.includes(S))).toEqual([])
+})
+
+// --- t20-t24, final-review fix wave (docs/deviations.md entries 18 and 19) ---------------
+
+test('t20 a handoff older than the ask fails the check: toast, no compaction (docs/deviations.md entry 18)', async ($, on) => {
+  const h = host(on, { stat: [file(5852, T0 + COUNTDOWN_MS - 1)] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  one(h, { ev: 'handoff.check', ph: 'COMPACTING>BACKOFF' })
+  expect(h.toasts()).toEqual([`Handoff file not written during this run: ${PATH}`])
+  expect(h.compacts).toEqual([])
+})
+
+test('t20 a stat whose mtimeMs is not a number fails the check (docs/deviations.md entry 18)', async ($, on) => {
+  const h = host(on, { stat: [file(5852, Number.NaN)] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(h.toasts()).toEqual([`Handoff file not written during this run: ${PATH}`])
+  expect(h.compacts).toEqual([])
+})
+
+for (const [label, mtime, compacts] of [['written in that turn: compacts', T0 + 6_000, 1], ['older than that turn: no compaction', T0 + 4_000, 0]] as const) {
+  test(`t21 a handoff run by hand from WATCH, file ${label} (docs/deviations.md entry 18)`, async ($, on) => {
+    const h = host(on, { stat: [file(5852, mtime)] })
+    await h.clock.set(T0 + 5_000)
+    await $.turn.start({ text: 'run the handoff skill', turnId: 'u1' })
+    await h.clock.set(T0 + 7_000)
+    await $.turn.complete(end(READY, 'u1'))
+    await h.clock.advance(1_000)
+    expect(h.compacts).toHaveLength(compacts)
+    if (compacts === 0) expect(h.toasts()).toEqual([`Handoff file not written during this run: ${PATH}`])
+  })
+}
+
+test('t22 forced fallback: attempt 1 stale, attempt 2 no marker, the known path written during the run compacts (docs/deviations.md entry 18)', async ($, on) => {
+  // Run 1 compacts on a fresh file and makes PATH the known path; run 2 is a /now.
+  const h = host(on, { stat: [file(5852, T0 + COUNTDOWN_MS), file(5852, T0), file(5852, T0 + 10_000_000)] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(h.compacts).toHaveLength(1)
+  await command($, 'now')
+  await h.clock.settle()
+  await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask2' })
+  await $.turn.complete(end(READY, 'ask2'))
+  await h.clock.settle()
+  expect(lastAsk(h).split('\n')[1]).toContain('Mode: forced.')
+  await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask3' })
+  await $.turn.complete(end('no marker', 'ask3'))
+  await $.turn.complete(end('still none', 't4'))
+  await h.clock.advance(1_000)
+  expect(h.trace.filter(x => x.startsWith('stat:'))).toHaveLength(3)
+  expect(h.compacts).toHaveLength(2)
+  expect(h.toasts()).toContain(`Forced handoff failed twice; compacting with the handoff written during this run: ${PATH}`)
+})
+
+test('t23 three forced runs with no handoff: the plugin pauses itself and says how to resume (docs/deviations.md entry 19)', async ($, on) => {
+  const h = host(on)
+  for (let run = 1; run <= 3; run++) {
+    expect(await command($, 'now')).toEqual({ text: 'Auto-compact started (forced).' })
+    for (const attempt of [1, 2]) {
+      await h.clock.settle()
+      await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: `r${run}a${attempt}` })
+      await $.turn.complete(end('no marker', `r${run}a${attempt}`))
+      await $.turn.complete(end('none again', `r${run}a${attempt}b`))
+    }
+  }
+  expect(h.toasts()).toEqual([
+    'Forced handoff failed twice; not compacting: no handoff file is known for this session',
+    'Forced handoff failed twice; not compacting: no handoff file is known for this session',
+    'Auto-compact paused: the forced handoff failed in 3 runs in a row (no handoff file is known for this session). Run /auto-compact:pause to resume.',
+  ])
+  expect(h.compacts).toEqual([])
+  one(h, { ev: 'turn.complete', ph: 'ASKING>PAUSED', cfail: '3' })
+  expect(await command($, 'pause')).toEqual({ text: 'Auto-compact resumed' })
 })

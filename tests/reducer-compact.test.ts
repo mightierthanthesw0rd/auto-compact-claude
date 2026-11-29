@@ -139,9 +139,11 @@ test('rejected 3 with compactFailures already 3 (a /now from the auto-pause): he
 test('three runs whose compaction is rejected 3 times: HANDOFF-READY resets failures, not compactFailures; 3rd run pauses (ref 1.13, decision 25)', () => {
   let s = at('WATCH')
   for (const run of [1, 2, 3]) {
+    // A handoff run by hand: its turn start is the reference for the file check (docs/deviations.md entry 18).
+    s = reduce(s, { type: 'turn.start', isMainAgent: true, text: 'run the handoff skill', turnId: `t${run}`, nowMs: run }, CFG).state
     s = reduce(s, end(200000, { answer: READY }), CFG).state
     expect(s.failures).toBe(0); expect(s.compactFailures).toBe(run - 1)
-    s = reduce(s, { type: 'handoff.check', path: P, ok: true, nowMs: 0 }, CFG).state
+    s = reduce(s, { type: 'handoff.check', path: P, ok: true, nowMs: run, mtimeMs: run }, CFG).state
     s = reduce(s, rejected(), CFG).state
     s = reduce(s, end(200000), CFG).state
     s = reduce(s, rejected(), CFG).state
@@ -225,17 +227,20 @@ for (const [name, answer, tokens] of [['above hard', 'done', 400000], ['soft, no
 }
 
 // ---------- Forced fallback (ref 1.9); the single-step rows are in reducer-ask.test.ts ----------
-test('forced fallback, no snapshot, run begun from PAUSED: PAUSED, none toast (ref 1.9 item 3, 1.12)', () => {
+// ref B.4's "no good snapshot" toast, reworded by docs/deviations.md entry 18
+const NONE_TOAST = toast('Forced handoff failed twice; not compacting: no handoff file is known for this session')
+test('forced fallback, no known path, run begun from PAUSED: PAUSED, none toast (ref 1.9 item 3, 1.12)', () => {
   const r = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, returnToPaused: true }), end(320000), CFG)
   expect(r.state).toMatchObject({ phase: 'PAUSED', backoff: null, ...cleared })
-  expect(r.effects).toContainEqual(toast('Forced handoff failed twice and there is no good snapshot; not compacting'))
+  expect(r.effects).toContainEqual(NONE_TOAST)
 })
-test('forced fallback, then success: WATCH, guard armed, last good snapshot kept (ref 1.9 items 2, 1.7.4)', () => {
-  const s = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, lastGoodHandoff: OLD }), end(320000), CFG).state
-  const r = reduce(s, done(320000, 9000), CFG)
+test('forced fallback, re-check passes, then success: WATCH, guard armed, path kept (ref 1.9 items 2, 1.7.4; docs/deviations.md entry 18)', () => {
+  let s = reduce(forced({ askAttempts: 2, noMarkerTurns: 1, lastGoodHandoff: OLD, runStartMs: 100 }), end(320000), CFG).state
+  s = reduce(s, { type: 'handoff.check', path: OLD, ok: true, nowMs: 200, mtimeMs: 150 }, CFG).state
+  const r = reduce(reduce(s, CALLED, CFG).state, done(320000, 9000), CFG)
   expect(r.state).toMatchObject({ phase: 'WATCH', guard: { baseline: null }, lastGoodHandoff: OLD, ...cleared })
 })
-test('/now with no snapshot: two failed attempts in a row end in BACKOFF (ref 1.12, 1.9 items 1, 3)', () => {
+test('/now with no known path: two failed attempts in a row end in BACKOFF (ref 1.12, 1.9 items 1, 3)', () => {
   let s = reduce(at('WATCH'), now({ tokens: 100000 }), CFG).state
   s = reduce(s, end(100000), CFG).state
   const r1 = reduce(s, end(100000), CFG)
@@ -243,7 +248,7 @@ test('/now with no snapshot: two failed attempts in a row end in BACKOFF (ref 1.
   s = reduce(r1.state, end(100000), CFG).state
   const r2 = reduce(s, end(100000, { nowMs: 5 }), CFG)
   expect(r2.state).toMatchObject({ phase: 'BACKOFF', backoff: { sinceMs: 5, turns: 0 } })
-  expect(r2.effects).toEqual([CLEAR_BANNER, toast('Forced handoff failed twice and there is no good snapshot; not compacting')])
+  expect(r2.effects).toEqual([CLEAR_BANNER, NONE_TOAST])
 })
 test('lastGoodHandoff survives settle and is cleared by reset (ref 1.9)', () => {
   const s = reduce(scheduled({ lastGoodHandoff: OLD }), skip(), CFG).state
@@ -277,11 +282,11 @@ test('/now in PAUSED: forced ask, returnToPaused, stays-paused reply (ref 1.12, 
 })
 test('/now from PAUSED: every way the run ends goes back to PAUSED (ref 1.12)', () => {
   const asked = reduce(at('PAUSED'), now({ tokens: 200000 }), CFG).state
-  const compacted = reduce(reduce(asked, end(200000, { answer: READY }), CFG).state, { type: 'handoff.check', path: P, ok: true, nowMs: 0 }, CFG).state
+  const compacted = reduce(reduce(asked, end(200000, { answer: READY }), CFG).state, { type: 'handoff.check', path: P, ok: true, nowMs: 0, mtimeMs: 0 }, CFG).state
   const ends: [string, State][] = [
     ['success', reduce(compacted, done(1, 1), CFG).state],
     ['skip', reduce(compacted, skip(), CFG).state],
-    ['failure (2nd attempt, no snapshot)', [1, 2, 3, 4].reduce(s => reduce(s, end(1), CFG).state, asked)],
+    ['failure (2nd attempt, no known path)', [1, 2, 3, 4].reduce(s => reduce(s, end(1), CFG).state, asked)],
     ['error', reduce(asked, err(), CFG).state],
     ['reset', reduce(asked, RESET, CFG).state],
   ]
