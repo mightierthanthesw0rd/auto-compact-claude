@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, Timer } from 'claude-code'
+import type { EngineInterface, FsStat, Register, Timer } from 'claude-code'
 
 import { buildAsk, buildCompactInstructions } from './lib/ask'
+import { PLUGIN_VERSION } from './lib/constants'
+import { formatAdapterLine, formatEventLine, formatLoadLine } from './lib/debug-line'
 import type { Config, Effect, Event, State } from './lib/reducer'
 import { first60, initialState, normalizeConfig, reduce } from './lib/reducer'
 
@@ -27,6 +29,8 @@ let timers: Timer[] = []
 let handoffDir: string | null = null
 // False after a session.start that says no person is at the prompt (-p, SDK): every hook then passes through (docs/deviations.md).
 let interactive = true
+// Four hex characters, new on each load: every debug line carries it (design item 11).
+let loadId = '0000'
 
 function dirname(path: string): string {
   const cut = path.lastIndexOf('/')
@@ -38,11 +42,22 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+// One line to the host's debug log. A logging failure must never change behavior: swallowed, never `fail`.
+function debug($: Api, line: string): void {
+  try {
+    $.ui.log(line, { to: 'debug' })
+  } catch {
+    // Nothing to do.
+  }
+}
+
 // Reduce, store the result, run its effects; returns the effects (the command hooks read `reply`).
 // `seen` gets the effects before any runs, so a caller learns them even if one then throws.
 async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void): Promise<Effect[]> {
+  const before = current
   const r = reduce(current, event, cfg)
   current = r.state
+  debug($, formatEventLine(loadId, before, event, r.state, r.effects))
   seen?.(r.effects)
   for (const effect of r.effects) await runEffect($, effect)
   return r.effects
@@ -80,9 +95,20 @@ async function compactNow($: Api): Promise<void> {
         typeof out.skip === 'string' ? { skip: out.skip } : { tokensBefore: out.tokensBefore, tokensAfter: out.tokensAfter }
     } catch (err) {
       const text = message(err)
-      $.ui.log(`auto-compact: compaction rejected: ${text}`, { to: 'debug' })
       result = { rejected: true, message: text }
     }
+    debug(
+      $,
+      formatAdapterLine(
+        loadId,
+        'compact',
+        'rejected' in result
+          ? { result: 'rejected', before: null, after: null, why: result.message }
+          : 'skip' in result
+            ? { result: 'skip', before: null, after: null, why: result.skip }
+            : { result: 'done', before: result.tokensBefore, after: result.tokensAfter },
+      ),
+    )
     await dispatch($, { type: 'compact.result', nowMs: await $.clock.now(), result })
   } catch (err) {
     await fail($, err)
@@ -92,12 +118,21 @@ async function compactNow($: Api): Promise<void> {
 // A rejected stat (a missing file) is not ok, not an error.
 async function verifyHandoff($: Api, path: string): Promise<void> {
   let ok = false
+  let stat: FsStat | undefined
+  let statErr: unknown
   try {
-    const stat = await $.fs.stat(path)
+    stat = await $.fs.stat(path)
     ok = stat.kind === 'file' && stat.size > 0
-  } catch {
+  } catch (err) {
+    statErr = err
     ok = false
   }
+  // Its own clock read: the dispatch below keeps its own, unchanged.
+  const fields =
+    stat === undefined
+      ? { err: message(statErr) }
+      : { ftype: stat.kind, size: stat.size, age: (await $.clock.now()) - stat.mtimeMs }
+  debug($, formatAdapterLine(loadId, 'stat', { path, ok, ...fields }))
   await dispatch($, { type: 'handoff.check', path, ok, nowMs: await $.clock.now() })
 }
 
@@ -121,6 +156,7 @@ function submitUser($: Api, text: string): void {
 // the ask's drop is the reducer's to settle (`ask.dropped`); a replay's drop is only reported, as a
 // rejection's toast is, but it is not a handler error (no state changes).
 function send($: Api, input: { text: string; asUser?: true }): void {
+  const what = input.asUser === true ? 'replay' : 'ask'
   const notDelivered = (): void => {
     try {
       $.ui.toast(`Held message not delivered: ${first60(input.text)}`)
@@ -129,10 +165,12 @@ function send($: Api, input: { text: string; asUser?: true }): void {
     }
   }
   const failed = (err: unknown): Promise<void> => {
+    debug($, formatAdapterLine(loadId, 'send', { what, result: 'failed', why: message(err) }))
     if (input.asUser === true) notDelivered()
     return fail($, err)
   }
   const refused = async (reason: string): Promise<void> => {
+    debug($, formatAdapterLine(loadId, 'send', { what, result: 'refused', why: reason }))
     try {
       if (input.asUser === true) {
         notDelivered()
@@ -144,8 +182,12 @@ function send($: Api, input: { text: string; asUser?: true }): void {
       await fail($, err)
     }
   }
+  const started = (): Promise<void> => {
+    debug($, formatAdapterLine(loadId, 'send', { what, result: 'started' }))
+    return Promise.resolve()
+  }
   const settled = (out: { drop?: string | undefined }): Promise<void> =>
-    typeof out.drop === 'string' ? refused(out.drop) : Promise.resolve()
+    typeof out.drop === 'string' ? refused(out.drop) : started()
   try {
     $.prompt.submit(input).then(settled, failed)
   } catch (err) {
@@ -164,10 +206,15 @@ function clearHeldLater($: Api, text: string): void {
 
 // Cosmetic: a failure is one log line, never the error path; `isFilled: false` is ignored.
 async function clearHeld($: Api, text: string): Promise<void> {
+  let match: boolean | undefined
+  let filled: boolean | undefined
   try {
     const box = await $.prompt.read()
-    if (box.text === text) await $.prompt.fill({ text: '', mode: 'replace' })
+    match = box.text === text
+    if (box.text === text) filled = (await $.prompt.fill({ text: '', mode: 'replace' })).isFilled
+    debug($, formatAdapterLine(loadId, 'box', { match, filled }))
   } catch (err) {
+    debug($, formatAdapterLine(loadId, 'box', { match, filled, err: message(err) }))
     try {
       $.ui.log(`auto-compact: prompt box not emptied after a hold: ${message(err)}`)
     } catch {
@@ -212,12 +259,28 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
     case 'memoryBand':
       await update($, noticesAtom, () => effect.notices)
       return
-    case 'startCountdown':
-      timers.push($.clock.after(effect.ms, () => void countdownDone($)))
+    case 'startCountdown': {
+      const setid = loadId
+      debug($, formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'set', ms: effect.ms }))
+      timers.push(
+        $.clock.after(effect.ms, () => {
+          debug($, formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'fired', setid }))
+          void countdownDone($)
+        }),
+      )
       return
-    case 'scheduleCompact':
-      timers.push($.clock.after(effect.delayMs, () => void compactNow($)))
+    }
+    case 'scheduleCompact': {
+      const setid = loadId
+      debug($, formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'set', ms: effect.delayMs }))
+      timers.push(
+        $.clock.after(effect.delayMs, () => {
+          debug($, formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'fired', setid }))
+          void compactNow($)
+        }),
+      )
       return
+    }
     case 'cancelTimers':
       for (const timer of timers) timer.cancel()
       timers = []
@@ -290,15 +353,28 @@ export const register: Register = (on, options) => {
   timers = []
   handoffDir = null
   interactive = true
+  loadId = Math.random().toString(16).slice(2, 6).padEnd(4, '0')
 
   // Fires before the first prompt, and again on each fresh load of the module.
+  // The load line is written here because `register` has no `$`; written in every session, interactive or not.
   on('session.start', ($, e, next) => {
     interactive = e.isInteractive
+    debug($, formatLoadLine(loadId, PLUGIN_VERSION, e.surface ?? undefined, cfg))
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
     if (!interactive) return next(e)
+    const answer: unknown = e.answer
+    debug(
+      $,
+      formatAdapterLine(loadId, 'turn', {
+        reason: e.reason,
+        agent: e.agentId !== undefined,
+        type: typeof answer,
+        len: typeof answer === 'string' ? answer.length : null,
+      }),
+    )
     try {
       const usage = await $.session.usage()
       await dispatch($, {
