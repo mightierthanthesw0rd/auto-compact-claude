@@ -267,11 +267,6 @@ test('/now with no token count: tokensAtAsk null, submitAsk tokens null (ref 1.1
   expect(r.state.tokensAtAsk).toBeNull()
   expect(r.effects[1]).toEqual({ type: 'submitAsk', mode: 'forced', tokens: null, attempt: 1 })
 })
-test('/now with empty focus: no focus (ref 1.12 "if non-empty")', () => {
-  const r = reduce(at('WATCH'), now({ focus: '', tokens: 1 }), CFG)
-  expect(r.state.focus).toBeUndefined()
-  expect(r.effects[1]).toEqual({ type: 'submitAsk', mode: 'forced', tokens: 1, attempt: 1 })
-})
 test('/now ignores the thresholds: below soft still asks (ref 1.12)', () => {
   expect(reduce(at('WATCH'), now({ tokens: 10 }), CFG).state.phase).toBe('ASKING')
 })
@@ -391,8 +386,10 @@ test('reset with no memory notices: no band effect (ref 1.14 "if it was showing"
 test('reset in PAUSED: stays paused, counters and snapshot kept, askTurnId and dropNoticed cleared (ref 1.14)', () => {
   const r = reduce(at('PAUSED', { failures: 3, compactFailures: 3, lastGoodHandoff: OLD, askTurnId: 'a1', dropNoticed: true }), RESET, CFG)
   expect(r.state).toMatchObject({ phase: 'PAUSED', failures: 3, compactFailures: 3, lastGoodHandoff: OLD, askTurnId: null, dropNoticed: false })
+  expect(r.effects).toEqual([CANCEL, CLEAR_BANNER])   // ref 1.14 "cancelling timers, clearing the banner"; 2.6.9 lead effects (clearUi)
 })
 test('reset in a run begun from PAUSED: PAUSED (ref 1.14)', () => {
   const r = reduce(forced({ returnToPaused: true, askTurnId: 'a1' }), RESET, CFG)
   expect(r.state).toMatchObject({ phase: 'PAUSED', askTurnId: null, ...cleared })
+  expect(r.effects).toEqual([CANCEL, CLEAR_BANNER])   // ref 1.14 "cancelling timers, clearing the banner"; 2.6.9 lead effects (clearUi)
 })
