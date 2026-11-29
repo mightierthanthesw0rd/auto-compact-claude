@@ -90,7 +90,7 @@ Repo path used below: `/Users/apenn/git-projects/auto-compact/auto-compact-claud
 
     `/auto-compact:now check that this focus text reaches the handoff`
 
-    You should see: a toast `Auto-compact started (forced).`, then the model writes a handoff and a `HANDOFF-READY:` line.
+    You should see: the reply `Auto-compact started (forced).` (a command reply, not a toast), then the model writes a handoff and a `HANDOFF-READY:` line.
 
 15. **TYPE NOTHING** until the toast `Auto-compacted <number> -> <number>` appears.
 
@@ -98,7 +98,7 @@ Repo path used below: `/Users/apenn/git-projects/auto-compact/auto-compact-claud
 
     `/auto-compact:pause`
 
-    You should see: a toast `Auto-compact paused`.
+    You should see: the reply `Auto-compact paused` (a command reply, not a toast).
 
 17. Type `/exit` and press Enter.
 
@@ -148,6 +148,7 @@ This run records host row 26: what the host does with a message typed in the wai
 23. Build a separate folder and start a new session with it:
 
     ```
+    rm -f /private/tmp/auto-compact-e2e-delay/debug.log
     bash tests/e2e/make-fixtures.sh /private/tmp/auto-compact-e2e-delay
     ```
 
@@ -181,6 +182,7 @@ Opus 5.5 passed the first run. Haiku is your default model, so repeat the main r
 
     ```
     cd /Users/apenn/git-projects/auto-compact/auto-compact-claude
+    rm -f /private/tmp/auto-compact-e2e-haiku/debug.log
     bash tests/e2e/make-fixtures.sh /private/tmp/auto-compact-e2e-haiku haiku
     ```
 
