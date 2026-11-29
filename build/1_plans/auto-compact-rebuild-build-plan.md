@@ -416,6 +416,8 @@ The coverage rule (design, Verification Plan) applies across Tasks 10 to 13: eve
 
 The controller tells the author to follow `tests/e2e/CHECKLIST.md`. Then it runs `node tests/e2e/check.mjs` on the three files the author names, and shows the result. The extra run is not a pass condition. Its result goes to Task 16.
 
+The author then repeats the checklist once with `--model haiku` (the author's default model since 2026-11-29), in its own folder and debug file, and the controller runs `check.mjs` on it too. Opus 5.5 passed the first live run; this pass checks that Haiku follows the ask, replies with marker lines only and does not resume work. A Haiku failure is a finding for the skill or ask text (Task 5/6 entries or a new deviation), not a stop.
+
 ### Task 16: Record the remaining host facts [Sonnet]
 
 Same procedure as Task 4, for every live row with no mark, plus row 26 from the extra run. Row 25 waits for STOP F. Use the `check.mjs` output and the author's checklist notes. Commit.
