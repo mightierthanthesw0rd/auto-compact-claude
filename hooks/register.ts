@@ -38,8 +38,13 @@ function dirname(path: string): string {
   return cut === 0 ? '/' : '.'
 }
 
+// Never throws: debug arguments are evaluated outside the helper's guard, and `String` throws on a null-prototype object.
 function message(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  try {
+    return err instanceof Error ? err.message : String(err)
+  } catch {
+    return 'unprintable'
+  }
 }
 
 // One line to the host's debug log. A logging failure must never change behavior: swallowed, never `fail`.
@@ -127,13 +132,12 @@ async function verifyHandoff($: Api, path: string): Promise<void> {
     statErr = err
     ok = false
   }
-  // Its own clock read: the dispatch below keeps its own, unchanged.
+  // One clock read, shared by the stat line's age and the dispatch.
+  const nowMs = await $.clock.now()
   const fields =
-    stat === undefined
-      ? { err: message(statErr) }
-      : { ftype: stat.kind, size: stat.size, age: (await $.clock.now()) - stat.mtimeMs }
+    stat === undefined ? { err: message(statErr) } : { ftype: stat.kind, size: stat.size, age: nowMs - stat.mtimeMs }
   debug($, formatAdapterLine(loadId, 'stat', { path, ok, ...fields }))
-  await dispatch($, { type: 'handoff.check', path, ok, nowMs: await $.clock.now() })
+  await dispatch($, { type: 'handoff.check', path, ok, nowMs })
 }
 
 function submitAsk($: Api, effect: Extract<Effect, { type: 'submitAsk' }>): void {

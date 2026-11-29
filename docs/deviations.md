@@ -112,6 +112,6 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
 ## 16. Two choices in the debug calls that item 10 leaves open
 
 - **Sources said**: Design item 10 (step 3) lists the debug calls but does not say how the file-check line gets `age`, or whether the load line is written in a non-interactive session (entry 13 came later).
-- **Chosen**: `verifyHandoff` reads `$.clock.now()` once more, after the stat, to compute `age` from `mtimeMs`. The `handoff.check` dispatch keeps its own clock read, unchanged. The load line is written in every session, interactive or not; the gated hooks write no lines when the session is not interactive.
-- **Why**: `age` needs a current time, and reusing one read would have changed the dispatch statement. The extra read is not guarded: if it rejects, the unchanged read on the next line would reject the same way, so the outcome is the same. A load line in a `-p` run shows that the plugin loaded and passed everything through.
-- **Ruled by**: the Task 8 implementer, under the author's 2026-11-29 rule; open to the controller's review.
+- **Chosen**: In `verifyHandoff` the clock read moved into a local, `nowMs`, shared by `age` (from `mtimeMs`) and the `handoff.check` dispatch. The load line is written in every session, interactive or not; the gated hooks write no lines when the session is not interactive.
+- **Why**: `age` needs a current time. One shared read keeps the original order (stat, clock, dispatch) and the same number of host calls. A load line in a `-p` run shows that the plugin loaded and passed everything through.
+- **Ruled by**: controller, under the author's 2026-11-29 rule.
