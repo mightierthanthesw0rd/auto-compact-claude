@@ -6,6 +6,7 @@ import { PLUGIN_VERSION } from './lib/constants'
 import { formatAdapterLine, formatEventLine, formatLoadLine } from './lib/debug-line'
 import type { Config, Effect, Event, State } from './lib/reducer'
 import { first60, initialState, normalizeConfig, reduce } from './lib/reducer'
+import { runEach } from './lib/run-each'
 
 // The adapter: engine events in, reducer events out; reducer effects run through `$`.
 // Every decision on the mod's state is the reducer's; this file only translates.
@@ -38,7 +39,7 @@ function dirname(path: string): string {
   return cut === 0 ? '/' : '.'
 }
 
-// Never throws: debug arguments are evaluated outside the helper's guard, and `String` throws on a null-prototype object.
+// Never throws: it is also used outside a guard, and `String` throws on a null-prototype object.
 function message(err: unknown): string {
   try {
     return err instanceof Error ? err.message : String(err)
@@ -48,9 +49,10 @@ function message(err: unknown): string {
 }
 
 // One line to the host's debug log. A logging failure must never change behavior: swallowed, never `fail`.
-function debug($: Api, line: string): void {
+// The line is built inside the guard (review M3), so a formatter that throws cannot skip what follows.
+function debug($: Api, line: () => string): void {
   try {
-    $.ui.log(line, { to: 'debug' })
+    $.ui.log(line(), { to: 'debug' })
   } catch {
     // Nothing to do.
   }
@@ -58,13 +60,15 @@ function debug($: Api, line: string): void {
 
 // Reduce, store the result, run its effects; returns the effects (the command hooks read `reply`).
 // `seen` gets the effects before any runs, so a caller learns them even if one then throws.
+// Review M4: once an effect throws, the rest are skipped except a replay (submitUser), whose text the
+// stored state no longer holds; then the first error goes to the caller's error path.
 async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void): Promise<Effect[]> {
   const before = current
   const r = reduce(current, event, cfg)
   current = r.state
-  debug($, formatEventLine(loadId, before, event, r.state, r.effects))
+  debug($, () => formatEventLine(loadId, before, event, r.state, r.effects))
   seen?.(r.effects)
-  for (const effect of r.effects) await runEffect($, effect)
+  await runEach(r.effects, effect => runEffect($, effect), effect => effect.type === 'submitUser')
   return r.effects
 }
 
@@ -102,8 +106,7 @@ async function compactNow($: Api): Promise<void> {
       const text = message(err)
       result = { rejected: true, message: text }
     }
-    debug(
-      $,
+    debug($, () =>
       formatAdapterLine(
         loadId,
         'compact',
@@ -137,7 +140,7 @@ async function verifyHandoff($: Api, path: string): Promise<void> {
   const nowMs = await $.clock.now()
   const fields =
     stat === undefined ? { err: message(statErr) } : { ftype: stat.kind, size: stat.size, age: nowMs - stat.mtimeMs }
-  debug($, formatAdapterLine(loadId, 'stat', { path, ok, ...fields }))
+  debug($, () => formatAdapterLine(loadId, 'stat', { path, ok, ...fields }))
   const mtimeMs: unknown = stat?.mtimeMs
   await dispatch($, {
     type: 'handoff.check',
@@ -163,29 +166,31 @@ function submitUser($: Api, text: string): void {
   $.clock.after(0, () => send($, { text, asUser: true }))
 }
 
-// A failed replay must not lose Alden's text (ruling R21): it is toasted before the error path runs.
+// A failed replay must not lose Alden's text (ruling R21): it is toasted, and put back in the prompt
+// box when the box is empty (review M2), before the error path runs.
 // A refused submit resolves `{ drop: reason }` instead of rejecting (PromptSubmitResult, decision 53):
 // the ask's drop is the reducer's to settle (`ask.dropped`); a replay's drop is only reported, as a
 // rejection's toast is, but it is not a handler error (no state changes).
 function send($: Api, input: { text: string; asUser?: true }): void {
   const what = input.asUser === true ? 'replay' : 'ask'
-  const notDelivered = (): void => {
+  const notDelivered = async (): Promise<void> => {
     try {
       $.ui.toast(`Held message not delivered: ${first60(input.text)}`)
     } catch {
       // The error path (or the log line) still reports it.
     }
+    await restoreHeld($, input.text)
   }
-  const failed = (err: unknown): Promise<void> => {
-    debug($, formatAdapterLine(loadId, 'send', { what, result: 'failed', why: message(err) }))
-    if (input.asUser === true) notDelivered()
+  const failed = async (err: unknown): Promise<void> => {
+    debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'failed', why: message(err) }))
+    if (input.asUser === true) await notDelivered()
     return fail($, err)
   }
   const refused = async (reason: string): Promise<void> => {
-    debug($, formatAdapterLine(loadId, 'send', { what, result: 'refused', why: reason }))
+    debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'refused', why: reason }))
     try {
       if (input.asUser === true) {
-        notDelivered()
+        await notDelivered()
         $.ui.log(`auto-compact: held message not sent: ${reason}`)
         return
       }
@@ -195,7 +200,7 @@ function send($: Api, input: { text: string; asUser?: true }): void {
     }
   }
   const started = (): Promise<void> => {
-    debug($, formatAdapterLine(loadId, 'send', { what, result: 'started' }))
+    debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'started' }))
     return Promise.resolve()
   }
   const settled = (out: { drop?: string | undefined }): Promise<void> =>
@@ -204,6 +209,26 @@ function send($: Api, input: { text: string; asUser?: true }): void {
     $.prompt.submit(input).then(settled, failed)
   } catch (err) {
     void failed(err)
+  }
+}
+
+// Review M2: the toast shows only the first 60 characters, so an undelivered replay's full text goes
+// back in the prompt box when the box is empty; text already there is Alden's and is left alone.
+// Never throws: a failure is one log line.
+async function restoreHeld($: Api, text: string): Promise<void> {
+  let empty: boolean | undefined
+  let filled: boolean | undefined
+  try {
+    empty = (await $.prompt.read()).text === ''
+    if (empty) filled = (await $.prompt.fill({ text, mode: 'replace' })).isFilled
+    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, filled }))
+  } catch (err) {
+    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, filled, err: message(err) }))
+    try {
+      $.ui.log(`auto-compact: held message not put back in the prompt box: ${message(err)}`)
+    } catch {
+      // Nothing more can be reported.
+    }
   }
 }
 
@@ -224,9 +249,9 @@ async function clearHeld($: Api, text: string): Promise<void> {
     const box = await $.prompt.read()
     match = box.text === text
     if (box.text === text) filled = (await $.prompt.fill({ text: '', mode: 'replace' })).isFilled
-    debug($, formatAdapterLine(loadId, 'box', { match, filled }))
+    debug($, () => formatAdapterLine(loadId, 'box', { match, filled }))
   } catch (err) {
-    debug($, formatAdapterLine(loadId, 'box', { match, filled, err: message(err) }))
+    debug($, () => formatAdapterLine(loadId, 'box', { match, filled, err: message(err) }))
     try {
       $.ui.log(`auto-compact: prompt box not emptied after a hold: ${message(err)}`)
     } catch {
@@ -273,10 +298,10 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
       return
     case 'startCountdown': {
       const setid = loadId
-      debug($, formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'set', ms: effect.ms }))
+      debug($, () => formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'set', ms: effect.ms }))
       timers.push(
         $.clock.after(effect.ms, () => {
-          debug($, formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'fired', setid }))
+          debug($, () => formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'fired', setid }))
           void countdownDone($)
         }),
       )
@@ -284,10 +309,10 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
     }
     case 'scheduleCompact': {
       const setid = loadId
-      debug($, formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'set', ms: effect.delayMs }))
+      debug($, () => formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'set', ms: effect.delayMs }))
       timers.push(
         $.clock.after(effect.delayMs, () => {
-          debug($, formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'fired', setid }))
+          debug($, () => formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'fired', setid }))
           void compactNow($)
         }),
       )
@@ -371,15 +396,14 @@ export const register: Register = (on, options) => {
   // The load line is written here because `register` has no `$`; written in every session, interactive or not.
   on('session.start', ($, e, next) => {
     interactive = e.isInteractive
-    debug($, formatLoadLine(loadId, PLUGIN_VERSION, e.surface ?? undefined, cfg))
+    debug($, () => formatLoadLine(loadId, PLUGIN_VERSION, e.surface ?? undefined, cfg))
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
     if (!interactive) return next(e)
     const answer: unknown = e.answer
-    debug(
-      $,
+    debug($, () =>
       formatAdapterLine(loadId, 'turn', {
         reason: e.reason,
         agent: e.agentId !== undefined,

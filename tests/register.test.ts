@@ -500,9 +500,12 @@ test('t18 a refused replay is toasted and logged, with no error (ref 1.10 Failed
   await typed($, 'short', 'ask1')
   await h.clock.settle()
   await toCompaction($, h)
-  expect(h.plain().slice(-3)).toEqual([
+  // review M2: the box is empty, so the full text goes back in it (t24). box.read lines are left out:
+  // the stand-in's prompt.fill reads the box too.
+  expect(h.plain().filter(x => x !== 'box.read').slice(-4)).toEqual([
     'submit:user:short',
     'toast:Held message not delivered: short',
+    'box.fill',
     'log:auto-compact: held message not sent: a Stop stands',
   ])
 })
@@ -601,4 +604,34 @@ test('t23 three forced runs with no handoff: the plugin pauses itself and says h
   expect(h.compacts).toEqual([])
   one(h, { ev: 'turn.complete', ph: 'ASKING>PAUSED', cfail: '3' })
   expect(await command($, 'pause')).toEqual({ text: 'Auto-compact resumed' })
+})
+
+// --- t24, final-review Minor M2 (M4 is tested in run-each.test.ts) ----------------------------------------------
+
+for (const [label, replay] of [['failed', new Error('submit failed')], ['refused', { drop: 'a Stop stands' }]] as const) {
+  test(`t24 a ${label} replay puts the full held text back in an empty prompt box (review M2; ruling R21)`, async ($, on) => {
+    const h = host(on, { replay })
+    await toAskTurn($, h)
+    await typed($, LONG, 'ask1')
+    await h.clock.settle()
+    const before = h.fills.length // the hold's own box clean-up (t11)
+    await toCompaction($, h)
+    await h.clock.settle()
+    expect(h.fills.slice(before)).toEqual([{ text: LONG, mode: 'replace' }])
+    expect(h.box.text).toBe(LONG)
+    expect(h.toasts()).toContain(`Held message not delivered: ${LONG.slice(0, 60)}`)
+  })
+}
+
+test('t24 a refused replay leaves a prompt box that already holds text alone (review M2)', async ($, on) => {
+  const h = host(on, { replay: { drop: 'a Stop stands' } })
+  await toAskTurn($, h)
+  await typed($, LONG, 'ask1')
+  await h.clock.settle()
+  h.box.text = 'typed since'
+  const before = h.fills.length
+  await toCompaction($, h)
+  await h.clock.settle()
+  expect(h.fills.slice(before)).toEqual([])
+  expect(h.box.text).toBe('typed since')
 })
