@@ -1,7 +1,8 @@
-// Static checks for the handoff skill and the plugin version. No dependencies.
+// Static checks for the handoff skill, the plugin version and the option defaults. No dependencies.
 import { readFileSync, existsSync } from 'node:fs';
+import { register } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const failures = [];
@@ -53,6 +54,28 @@ if (constants !== null && pluginText !== null) {
         `version mismatch: constants.ts PLUGIN_VERSION=${match[1]} plugin.json version=${manifestVersion}`,
       );
     }
+  }
+}
+
+// Review M5: the manifest's option defaults must equal the reducer's (normalizeConfig({}), entry 17).
+// Node strips the types; the hook below adds the `.ts` the reducer's own imports leave out.
+if (pluginText !== null) {
+  register('data:text/javascript,' + encodeURIComponent(
+    "export async function resolve(s, c, next) { if (/^\\.\\.?\\//.test(s) && !/\\.[cm]?[jt]s$/.test(s)) s += '.ts'; return next(s, c) }"));
+  try {
+    const { normalizeConfig } = await import(pathToFileURL(join(root, 'hooks/lib/reducer.ts')).href);
+    const reducerDefaults = normalizeConfig({});
+    const manifestDefaults = Object.fromEntries(
+      Object.entries(JSON.parse(pluginText).userConfig ?? {}).map(([key, option]) => [key, option.default]),
+    );
+    const keys = [...new Set([...Object.keys(reducerDefaults), ...Object.keys(manifestDefaults)])];
+    for (const key of keys) {
+      if (reducerDefaults[key] !== manifestDefaults[key]) {
+        failures.push(`default mismatch: ${key}: plugin.json=${manifestDefaults[key]} normalizeConfig({})=${reducerDefaults[key]}`);
+      }
+    }
+  } catch (err) {
+    failures.push(`defaults check: ${err.message}`);
   }
 }
 
