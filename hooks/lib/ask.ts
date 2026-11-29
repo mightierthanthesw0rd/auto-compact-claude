@@ -31,7 +31,7 @@ export function buildAsk(i: AskInput): string {
 
 export function buildCompactInstructions(dir?: string): string {
   const text =
-    'A handoff snapshot and the session rules will be re-injected after compaction, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead.'
+    'After compaction the session is given the paths of a handoff snapshot and of the session rules, and reads both files from disk, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead.'
   if (dir === undefined) return text
   return `${text} End the summary with this line, verbatim: "If no line starting [auto-compact] handoff.md is in your context, read ${dir}/session-rules.md, then ${dir}/handoff.md, before acting."`
 }

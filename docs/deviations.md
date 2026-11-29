@@ -94,3 +94,10 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
 - **Chosen**: `register.ts` adds a `session.start` hook that stores `e.isInteractive`. When that is false, every other hook in the module returns `next(e)` at once: `turn.complete`, `turn.start`, `prompt.submit`, `session.end`, both `command.run` hooks and `ui.render`. So there are no reducer events, state writes, banner, ask or compaction. Until a `session.start` is seen the plugin is active, and `register` resets it to active on each load. No option was added.
 - **Why**: The intended outcome is the original's: no auto-compaction in `-p` or SDK sessions, where no one sees the banner and `$.prompt.read()` returns `''`. By the host types, `session.start` fires before the first prompt, and the first one is awaited. It fires again on each fresh load of the module, so a reload sets the flag again. `isInteractive` is "false for a `-p` run or the SDK". The SessionStart command hook (`inject-hook.mjs`) is outside the module and is not gated. It only acts if the transcript holds a `HANDOFF-READY` line, which the gated plugin never asks for.
 - **Ruled by**: controller, under the author's 2026-11-29 rule.
+
+## 14. The compaction instruction says the session reads the handoff from disk
+
+- **Sources said**: Ref L860 and L1282 say the handoff snapshot and the session rules are re-injected after compaction. The current text in `hooks/lib/ask.ts` L34 repeats that.
+- **Chosen**: The instruction says the session is given the paths of both files and reads them from disk, and keeps the instruction to keep the summary short.
+- **Why**: The plugin adds one line per file that names the file and its write time, not its content (`hooks/lib/inject-format.mjs` L28-29; observed in the first run, host row 16). The text is changed to match what the session receives.
+- **Ruled by**: the author, 2026-11-29 (skill audit entry 1a).
