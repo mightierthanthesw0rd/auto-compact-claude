@@ -1,0 +1,525 @@
+import { test, expect, mock } from 'claude-code/testing'
+import type { Engine, MockClock } from 'claude-code/testing'
+import type { FsStat, On, PromptSubmitInput, SessionCompactResult } from 'claude-code'
+
+// Adapter tests (design item 23) against the kit's stand-in host. Expected values come from
+// ref 2.5 (with 1.x and Appendix B for exact texts) for the original behavior, and from design
+// items 9-11 for the extended hold and the debug lines; each test names its source.
+// Every host call the plugin makes is answered here: the kit's bottom hook throws otherwise.
+
+const T0 = 1_000_000
+const TOKENS = 200_000 // above the default soft threshold (150000), below hard (300000): a normal run
+const PATH = '/t/auto-compact/handoff.md'
+const READY = `HANDOFF-READY: ${PATH} (12 lines)`
+const HOLD_REASON = 'held by auto-compact until the compaction finishes' // ref B.7
+const HOST_PREFIX = 'The auto-compact plugin sent a message:\n' // ref 1.10
+const LONG = 'x'.repeat(50) + 'abcdefghij' + 'TAIL-NOT-SHOWN' // 74 characters; its first 60 end at 'j'
+const SUMMARY = [{ role: 'user' as const, text: 'summary', toolUses: [] }]
+
+type Stat = FsStat | Error | Promise<FsStat>
+type Compact = SessionCompactResult | Error | Promise<SessionCompactResult>
+type Submit = { drop: string } | Error
+
+type Opts = {
+  debugThrows?: boolean
+  stat?: Stat[] // answered in order; the last repeats
+  compact?: Compact[]
+  replay?: Submit // how the stand-in answers a replay (asUser) submit
+  filled?: boolean[]
+}
+
+type Host = {
+  clock: MockClock
+  trace: string[] // everything the plugin did, in order; debug lines as `debug:<line>`
+  debugTries: number
+  submits: PromptSubmitInput[]
+  compacts: (string | undefined)[]
+  fills: { text: string; mode: string }[]
+  box: { text: string } // the prompt box the stand-in reads and fills
+  debug: () => string[]
+  toasts: () => string[]
+  plain: () => string[] // the trace less debug lines
+}
+
+const file = (size: number, mtimeMs: number): FsStat => ({ kind: 'file', size, mtimeMs, isLink: false })
+const nth = <T>(xs: T[], i: number): T => xs[Math.min(i, xs.length - 1)] as T
+
+function host(on: On, o: Opts = {}): Host {
+  const trace: string[] = []
+  const h: Host = {
+    clock: mock.clock(on, { now: T0 }),
+    trace,
+    debugTries: 0,
+    submits: [],
+    compacts: [],
+    fills: [],
+    box: { text: '' },
+    debug: () => trace.filter(x => x.startsWith('debug:')).map(x => x.slice(6)),
+    toasts: () => trace.filter(x => x.startsWith('toast:')).map(x => x.slice(6)),
+    plain: () => trace.filter(x => !x.startsWith('debug:')),
+  }
+  let stats = 0, compacts = 0
+  on('ui.log', (_$, e) => {
+    if (e.to === 'debug') {
+      h.debugTries++
+      if (o.debugThrows) throw new Error('debug sink down')
+      trace.push(`debug:${e.text}`)
+    } else trace.push(`log:${e.text}`)
+    return { value: undefined }
+  })
+  on('ui.toast', (_$, e) => {
+    trace.push(`toast:${e.text}`)
+    return { value: undefined }
+  })
+  on('state.set', (_$, e, next) => {
+    if (e.key === 'banner') trace.push(`banner:${String(e.value)}`)
+    return next(e)
+  })
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('command.run', () => ({ text: 'passed to the host' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: TOKENS, window: 1_000_000 }, rateLimits: [] } }))
+  on('fs.stat', async (_$, e) => {
+    trace.push(`stat:${e.path}`)
+    const a = await nth(o.stat ?? [file(5852, T0)], stats++)
+    if (a instanceof Error) throw a
+    return { value: a }
+  })
+  on('session.compact', async (_$, e) => {
+    trace.push('compact')
+    h.compacts.push(e.instructions)
+    const a = await nth(o.compact ?? [{ messages: SUMMARY, tokensBefore: TOKENS, tokensAfter: 20_000 }], compacts++)
+    if (a instanceof Error) throw a
+    return a
+  })
+  on('prompt.submit', (_$, e) => {
+    h.submits.push(e)
+    const kind = e.origin.kind === 'plugin' ? ('asUser' in e.origin && e.origin.asUser ? 'user' : 'ask') : e.origin.kind
+    trace.push(kind === 'ask' ? 'submit:ask' : `submit:${kind}:${e.text}`)
+    if (kind === 'user' && o.replay !== undefined) {
+      if (o.replay instanceof Error) throw o.replay
+      return o.replay
+    }
+    return { text: e.text }
+  })
+  on('prompt.read', () => {
+    trace.push('box.read')
+    return { value: { text: h.box.text, cursor: h.box.text.length } }
+  })
+  on('prompt.fill', (_$, e) => {
+    h.fills.push({ text: e.text, mode: e.mode })
+    trace.push('box.fill')
+    if (e.mode === 'replace') h.box.text = e.text
+    return { isFilled: nth(o.filled ?? [true], h.fills.length - 1) }
+  })
+  return h
+}
+
+// --- driving the host --------------------------------------------------------------------
+
+const end = (answer: string, turnId: string, over: { agentId?: string; reason?: 'answer' | 'aborted' | 'error' } = {}) =>
+  ({ answer, durationMs: 1, isAborted: over.reason === 'aborted', turnId, reason: over.reason ?? 'answer', ...(over.agentId === undefined ? {} : { agentId: over.agentId }) })
+
+const typed = ($: Engine, text: string, turnId?: string) =>
+  $.prompt.submit({ text, wait: false, origin: { kind: 'composer' }, ...(turnId === undefined ? {} : { turnId }) })
+
+const command = ($: Engine, name: 'now' | 'pause', args = '') => $.command.run({ command: `auto-compact:${name}`, args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
+
+const lastAsk = (h: Host): string => {
+  const ask = h.submits.filter(s => s.origin.kind === 'plugin' && !('asUser' in s.origin)).at(-1)
+  if (ask === undefined) throw new Error('no ask was submitted')
+  return ask.text
+}
+
+// Threshold turn end, the countdown, the ask, and the ask turn's start (ref 2.5 hooks 2-3; ref 1.7.1-1.7.3).
+async function toAskTurn($: Engine, h: Host): Promise<void> {
+  await $.turn.complete(end('ok', 't1'))
+  await h.clock.advance(5_000)
+  await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask1' })
+}
+
+// The handoff reply ends the ask turn; the file check passes; the compact timer fires (ref 1.7.4).
+async function toCompaction($: Engine, h: Host, reply = READY): Promise<void> {
+  await $.turn.complete(end(reply, 'ask1'))
+  await h.clock.advance(1_000)
+}
+
+// A debug line as key -> value; a quoted value (path, err, why) is kept with its quotes.
+const fields = (line: string): Record<string, string> =>
+  Object.fromEntries([...line.replace(/^dbg id=/, 'id=').matchAll(/(\S+?)=("(?:[^"\\]|\\.)*"|\S*)/g)].map(m => [m[1] ?? '', m[2] ?? '']))
+const matches = (line: string, want: Record<string, string>): boolean => Object.entries(want).every(([k, v]) => fields(line)[k] === v)
+const lines = (h: Host, want: Record<string, string>): string[] => h.debug().filter(l => matches(l, want))
+const indexOf = (h: Host, want: Record<string, string>): number => h.debug().findIndex(l => matches(l, want))
+const one = (h: Host, want: Record<string, string>): Record<string, string> => {
+  const found = lines(h, want)
+  expect(found.length, `one debug line with ${JSON.stringify(want)} in:\n${h.debug().join('\n')}`).toBe(1)
+  return fields(found[0] ?? '')
+}
+
+// The full run with nothing held, as the host sees it (ref 2.5; ref 1.7.1-1.7.4; texts from B.3, B.4).
+const FULL_RUN = [
+  'banner:*** Auto-compaction in 5s ***',
+  'banner:*** Auto-compacting: messages will queue ***',
+  'submit:ask',
+  `stat:${PATH}`,
+  'compact',
+  'banner:null',
+  'toast:Auto-compacted 200000 -> 20000',
+]
+
+// --- the fourteen tests of design item 23 ------------------------------------------------
+
+test('t01 load line (design items 10, 11; docs/deviations.md entry 16)', { options: { softThreshold: 120_000 } }, async ($, on) => {
+  const h = host(on)
+  expect(await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })).toEqual({ cwd: '/x' })
+  expect(h.debug()).toHaveLength(1)
+  // item 11: the version, the surface, and the five options after defaults are applied.
+  expect(h.debug()[0]).toMatch(/^dbg id=[0-9a-f]{4} load=1 v=0\.1\.0 surface=terminal soft=120000 hard=300000 turns=3 minutes=5 countdown=5$/)
+  expect(h.plain()).toEqual([])
+})
+
+test('t02 full run from threshold to compaction (ref 2.5)', async ($, on) => {
+  const h = host(on)
+  expect(await $.turn.complete(end('ok', 't1'))).toEqual({ text: 'ok' }) // hook 2: always next(e)
+  await h.clock.advance(5_000)
+  expect(lastAsk(h).split('\n')[0]).toBe('[auto-compact ask]') // ref B.1
+  expect('asUser' in (h.submits[0]?.origin ?? {})).toBe(false)
+  await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask1' })
+  await toCompaction($, h)
+  expect(h.plain()).toEqual(FULL_RUN)
+  // R13, ref B.2: once a handoff is verified, the instructions point at its folder.
+  expect(h.compacts[0]).toContain(`read /t/auto-compact/session-rules.md, then ${PATH}, before acting.`)
+})
+
+test('t03 message typed over the ask turn is held and replayed (ref 2.5 hook 4; ref 1.10)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  await typed($, 'first', 'ask1')
+  await typed($, 'second', 'ask1')
+  await h.clock.settle()
+  await toCompaction($, h)
+  expect(h.plain().filter(x => !x.startsWith('box.')).slice(3)).toEqual([
+    'toast:Held until after compaction: first',
+    'toast:Held until after compaction: second',
+    `stat:${PATH}`,
+    'compact',
+    'banner:null',
+    'toast:Auto-compacted 200000 -> 20000',
+    // ref 1.10 Release: one message, joined by a blank line, as the user's own, after the run's toast.
+    'submit:user:first\n\nsecond',
+  ])
+})
+
+test('t04 a throwing debug log call changes no state and no counter (design item 10)', async ($, on) => {
+  const h = host(on, { debugThrows: true })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(h.debugTries).toBeGreaterThan(10)
+  // The same host calls, in the same order, as the run in t02; no `auto-compact error:` log line, so no handler error was counted (ref 1.13).
+  expect(h.plain()).toEqual(FULL_RUN)
+})
+
+test('t05 desktop cause 1: a reply the plugin does not recognise (design item 11 cause table)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  // A subagent's turn end with an empty reply.
+  await $.turn.complete(end('', 'sub1', { agentId: 'a1' }))
+  expect(one(h, { kind: 'turn', agent: '1', type: 'string', len: '0' }).reason).toBe('answer')
+  expect(one(h, { ev: 'turn.complete', main: '0' })).toEqual(expect.objectContaining({ len: '0', markers: 'none', near: '0', fx: '-' }))
+  // The ask turn ends with the marker inside a code fence: not a marker (ref 1.8), but the near-miss flag is set.
+  const reply = `Done.\n\`\`\`\n${READY}\n\`\`\``
+  await $.turn.complete(end(reply, 'ask1'))
+  one(h, { kind: 'turn', agent: '0', len: String(reply.length), reason: 'answer' })
+  expect(one(h, { ev: 'turn.complete', main: '1', len: String(reply.length) })).toEqual(
+    expect.objectContaining({ ph: 'ASKING>ASKING', len: String(reply.length), markers: 'none', pathok: '-', near: '1', reason: 'answer' }),
+  )
+  // A main turn end with another reason.
+  await $.turn.complete(end('', 't2', { reason: 'error' }))
+  one(h, { kind: 'turn', reason: 'error', agent: '0' })
+  one(h, { ev: 'turn.complete', reason: 'error', main: '1' })
+  expect(lines(h, { kind: 'stat' })).toEqual([])
+})
+
+test('t06 desktop cause 2: the file check throws (design item 11 cause table)', async ($, on) => {
+  const h = host(on, { stat: [new Error('ENOENT: no such file')] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  one(h, { ev: 'turn.complete', markers: 'ready', pathok: '1', ph: 'ASKING>COMPACTING' })
+  const stat = one(h, { kind: 'stat' })
+  expect(stat).toEqual(expect.objectContaining({ path: JSON.stringify(PATH), ok: '0' }))
+  expect(stat.err?.startsWith('"')).toBe(true)
+  expect(stat.ftype).toBe(undefined)
+  expect(indexOf(h, { kind: 'stat' })).toBeLessThan(indexOf(h, { ev: 'handoff.check' }))
+  one(h, { ev: 'handoff.check', ph: 'COMPACTING>BACKOFF' })
+  expect(h.toasts()).toContain(`Handoff file missing or empty: ${PATH}`) // ref 1.7.4, B.4
+  expect(h.trace).not.toContain('compact')
+})
+
+test('t06 desktop cause 2: the file is empty (design item 11 cause table)', async ($, on) => {
+  const h = host(on, { stat: [file(0, T0 + 5_000 - 2_100)] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  one(h, { ev: 'turn.complete', markers: 'ready', pathok: '1' })
+  // age = the clock at the check (T0 + 5000) less mtimeMs (deviation 16).
+  expect(one(h, { kind: 'stat' })).toEqual({ id: expect.any(String), kind: 'stat', path: JSON.stringify(PATH), ok: '0', ftype: 'file', size: '0', age: '2100' })
+  expect(h.toasts()).toContain(`Handoff file missing or empty: ${PATH}`)
+})
+
+test('t07 desktop cause 3: the compact call is refused (design item 11 cause table)', async ($, on) => {
+  const h = host(on, { stat: [file(5852, T0 + 5_000 - 2_100)], compact: [new Error('a turn is running')] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(one(h, { kind: 'stat' })).toEqual(expect.objectContaining({ ok: '1', ftype: 'file', size: '5852', age: '2100' }))
+  one(h, { kind: 'timer', what: 'compact', at: 'set', ms: '1000' })
+  const fired = one(h, { kind: 'timer', what: 'compact', at: 'fired' })
+  expect(fired.setid).toBe(fired.id)
+  one(h, { ev: 'compact.called', step: 'calling' })
+  const res = one(h, { kind: 'compact', result: 'rejected' })
+  expect(res).toEqual(expect.objectContaining({ before: '-', after: '-' }))
+  expect(res.why?.startsWith('"')).toBe(true)
+  one(h, { ev: 'compact.result', step: 'rejected', rej: '1' })
+  const order = ([{ kind: 'stat' }, { what: 'compact', at: 'fired' }, { ev: 'compact.called' }, { kind: 'compact' }, { ev: 'compact.result' }] as Record<string, string>[]).map(w => indexOf(h, w))
+  expect([...order].sort((a, b) => a - b)).toEqual(order)
+})
+
+test('t07 desktop cause 3: the compact call is skipped (design item 11 cause table)', async ($, on) => {
+  const h = host(on, { compact: [{ skip: 'a hook vetoed it' }] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(one(h, { kind: 'compact' })).toEqual({ id: expect.any(String), kind: 'compact', result: 'skip', before: '-', after: '-', why: '"a hook vetoed it"' })
+  expect(h.toasts()).toContain('Auto-compact skipped: a hook vetoed it') // ref B.4
+})
+
+test('t07 desktop cause 3: the compaction does little (design item 11 cause table)', async ($, on) => {
+  const h = host(on, { compact: [{ messages: SUMMARY, tokensBefore: 100_000, tokensAfter: 95_000 }] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(one(h, { kind: 'compact' })).toEqual({ id: expect.any(String), kind: 'compact', result: 'done', before: '100000', after: '95000' })
+})
+
+test('t08 /auto-compact:now replies (ref 2.5 hook 6; ref 1.12, B.6)', async ($, on) => {
+  const h = host(on)
+  expect(await command($, 'now', '  keep the tests  ')).toEqual({ text: 'Auto-compact started (forced).' })
+  expect(h.submits).toEqual([]) // deferred: not submitted inside command.run (ref 2.5 submitAsk)
+  await h.clock.settle()
+  const ask = lastAsk(h).split('\n')
+  expect(ask).toContain('Focus: keep the tests') // args.trim() (ref 2.5 hook 6; B.1)
+  expect(ask[1]).toContain(`Context is at ${TOKENS} tokens`)
+  expect(ask[1]).toContain('Mode: forced.')
+  expect(h.plain().slice(0, 2)).toEqual(['banner:*** Auto-compacting: messages will queue ***', 'submit:ask'])
+  expect(await command($, 'now')).toEqual({ text: 'Auto-compact is already running.' })
+  expect(await command($, 'pause')).toEqual({ text: 'Auto-compact paused' })
+  expect(await command($, 'now')).toEqual({ text: 'Auto-compact started (forced); it stays paused afterwards.' })
+})
+
+test('t09 /auto-compact:pause replies (ref 2.5 hook 6; ref 1.12, B.6)', async ($, on) => {
+  const h = host(on)
+  expect(await command($, 'pause')).toEqual({ text: 'Auto-compact paused' })
+  expect(await command($, 'pause')).toEqual({ text: 'Auto-compact resumed' })
+  await $.turn.complete(end('ok', 't1'))
+  expect(await command($, 'pause')).toEqual({ text: 'Auto-compact paused' })
+  expect(h.plain().slice(-1)).toEqual(['banner:null']) // clearUi: the countdown banner goes
+  await command($, 'now')
+  expect(await command($, 'pause')).toEqual({ text: 'Auto-compact is running a requested compaction and stays paused afterwards.' })
+})
+
+test('t10 a held message is dropped with the reference drop reason (ref 2.5 hook 4; ref 1.10, B.7)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  expect(await typed($, 'hold me', 'ask1')).toEqual({ drop: HOLD_REASON })
+  expect(h.trace).not.toContain('submit:composer:hold me')
+  // Only a plain prompt from the prompt box is held (ref 1.10 hold rule; the adapter maps the host's fields).
+  const base = { wait: false, turnId: 'ask1' }
+  expect(await $.prompt.submit({ ...base, text: 'sdk', origin: { kind: 'sdk' } })).toEqual({ text: 'sdk' })
+  expect(await $.prompt.submit({ ...base, text: 'meta', origin: { kind: 'composer' }, isMeta: true })).toEqual({ text: 'meta' })
+  expect(await $.prompt.submit({ ...base, text: 'pic', origin: { kind: 'composer' }, attachments: [{ type: 'image' }] })).toEqual({ text: 'pic' })
+  expect(await $.prompt.submit({ ...base, text: '/foo', origin: { kind: 'composer' }, command: { name: 'foo', args: '' } })).toEqual({ text: '/foo' })
+  expect(h.toasts()).toEqual(['Held until after compaction: hold me'])
+})
+
+test('t11 the prompt box is emptied only when it holds exactly the held text (ref 2.5 clearHeld; design item 10)', async ($, on) => {
+  const h = host(on, { filled: [false, true] })
+  await toAskTurn($, h)
+  // The box holds: the held text (fill answers isFilled false), the held text (true), other text.
+  for (const [text, box] of [['exact', 'exact'], ['exact', 'exact'], ['other', 'other text']]) {
+    h.box.text = box ?? ''
+    await typed($, text ?? '', 'ask1')
+    await h.clock.settle()
+  }
+  expect(h.fills).toEqual([{ text: '', mode: 'replace' }, { text: '', mode: 'replace' }])
+  expect(lines(h, { kind: 'box' }).map(fields).map(f => `${f.match} ${f.filled}`)).toEqual(['1 0', '1 1', '0 -'])
+  // isFilled false is ignored (ref 2.5): no log line, no error.
+  expect(h.trace.filter(x => x.startsWith('log:'))).toEqual([])
+})
+
+test('t12 a refused compact call is retried at the next main-agent answer turn end (ref 2.5 compactNow; ref 1.6 step 3a; design item 10)', async ($, on) => {
+  const h = host(on, { compact: [new Error('a turn is running'), { messages: SUMMARY, tokensBefore: TOKENS, tokensAfter: 20_000 }] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  one(h, { kind: 'compact', result: 'rejected' })
+  // The original's own rejection line is gone (docs/deviations.md entry 9).
+  expect(h.trace.filter(x => x.includes('compaction rejected'))).toEqual([])
+  await $.turn.complete(end('sub', 's1', { agentId: 'a1' }))
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.advance(5_000)
+  expect(lines(h, { kind: 'timer', what: 'compact', at: 'set' })).toHaveLength(1)
+  expect(h.compacts).toHaveLength(1)
+  await $.turn.complete(end('ok', 't3'))
+  expect(lines(h, { kind: 'timer', what: 'compact', at: 'set' })).toHaveLength(2)
+  await h.clock.advance(1_000)
+  expect(h.compacts).toHaveLength(2)
+  expect(h.toasts()).toEqual(['Auto-compacted 200000 -> 20000'])
+})
+
+test('t13 held in the wait before the compact call (design item 9)', async ($, on) => {
+  let statDone: (s: FsStat) => void = () => {}
+  const pending = new Promise<FsStat>(r => { statDone = r })
+  const h = host(on, { stat: [pending] })
+  await toAskTurn($, h)
+  const ended = $.turn.complete(end(READY, 'ask1'))
+  await h.clock.settle()
+  // Step verifying: the file check is still out. No turn is running, so no turnId.
+  expect(await typed($, 'during the check')).toEqual({ drop: HOLD_REASON })
+  statDone(file(5852, T0))
+  await ended
+  await h.clock.settle()
+  one(h, { ev: 'handoff.check', step: 'scheduled' })
+  // Step scheduled: the 1-second wait before the call.
+  expect(await typed($, 'during the wait')).toEqual({ drop: HOLD_REASON })
+  await h.clock.advance(1_000)
+  expect(h.plain().filter(x => x.startsWith('toast:') || x.startsWith('submit:'))).toEqual([
+    'submit:ask',
+    'toast:Held until after compaction: during the check',
+    'toast:Held until after compaction: during the wait',
+    'toast:Auto-compacted 200000 -> 20000',
+    'submit:user:during the check\n\nduring the wait',
+  ])
+})
+
+test('t14 not held while compact pending (design item 9)', async ($, on) => {
+  let compactDone: (r: SessionCompactResult) => void = () => {}
+  const pending = new Promise<SessionCompactResult>(r => { compactDone = r })
+  const h = host(on, { compact: [pending] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(h.compacts).toHaveLength(1)
+  one(h, { ev: 'compact.called', step: 'calling' })
+  expect(lines(h, { kind: 'compact' })).toEqual([]) // the call is still out
+  expect(await typed($, 'during the call')).toEqual({ text: 'during the call' })
+  expect(one(h, { ev: 'prompt.submit' })).toEqual(expect.objectContaining({ step: 'calling', held: '0', fx: '-' }))
+  compactDone({ messages: SUMMARY, tokensBefore: TOKENS, tokensAfter: 20_000 })
+  await h.clock.settle()
+  expect(h.plain().filter(x => x.startsWith('toast:') || x.startsWith('submit:'))).toEqual([
+    'submit:ask',
+    'submit:composer:during the call',
+    'toast:Auto-compacted 200000 -> 20000',
+  ])
+})
+
+// --- t15-t19, added by the controller ----------------------------------------------------
+
+for (const [label, args] of [['an empty', ''], ['a whitespace-only', ' \t  ']] as const) {
+  test(`t15 /auto-compact:now with ${label} argument: no focus (ref 2.5 hook 6, args.trim(); ref B.1)`, async ($, on) => {
+    const h = host(on)
+    expect(await command($, 'now', args)).toEqual({ text: 'Auto-compact started (forced).' })
+    await h.clock.settle()
+    expect(lastAsk(h).split('\n').filter(l => l.startsWith('Focus:'))).toEqual([])
+    one(h, { ev: 'command.now', focus: '0' })
+  })
+}
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`t16 session.end ${reason} resets: held messages discarded, banner cleared (ref 2.5 hook 5; ref 1.14, 1.10)`, async ($, on) => {
+    const h = host(on)
+    await toAskTurn($, h)
+    await typed($, 'short', 'ask1')
+    await typed($, LONG, 'ask1')
+    await h.clock.settle()
+    const before = h.plain().length
+    await $.session.end({ reason, sessionId: 's1', resume: { id: 's1' } })
+    // ref 1.14 gives no order between the discard toasts and the banner.
+    expect([...h.plain().slice(before)].sort()).toEqual([
+      'banner:null',
+      'toast:Held message discarded (session changed): short',
+      `toast:Held message discarded (session changed): ${LONG.slice(0, 60)}`,
+    ])
+    await h.clock.advance(10_000)
+    expect(h.trace.filter(x => x.startsWith('submit:user'))).toEqual([])
+  })
+}
+
+test('t16 session.end with another reason changes nothing (ref 1.14)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  await typed($, 'kept', 'ask1')
+  await h.clock.settle()
+  const before = h.plain().length
+  await $.session.end({ reason: 'other', sessionId: 's1', resume: { id: 's1' } })
+  expect(h.plain().slice(before)).toEqual([])
+  await toCompaction($, h)
+  expect(h.plain().slice(-2)).toEqual(['toast:Auto-compacted 200000 -> 20000', 'submit:user:kept'])
+})
+
+test('t17 non-interactive session: no ask, banner, toast or event line (docs/deviations.md entry 13)', async ($, on) => {
+  const h = host(on)
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  expect(await $.turn.complete(end('ok', 't1'))).toEqual({ text: 'ok' })
+  await h.clock.advance(10_000)
+  expect(await typed($, 'hello')).toEqual({ text: 'hello' })
+  expect(await command($, 'now')).toEqual({ text: 'passed to the host' }) // the command hook passes through too
+  expect(h.plain()).toEqual(['submit:composer:hello'])
+  // The load line may appear (deviation 16); nothing else is written to debug.
+  expect(h.debug()).toHaveLength(1)
+  expect(fields(h.debug()[0] ?? '')).toEqual(expect.objectContaining({ load: '1', surface: '-' }))
+})
+
+test('t18 a failed replay is toasted, then the error path runs (ref 1.10 Failed replay, R21; ref B.4)', async ($, on) => {
+  const h = host(on, { replay: new Error('submit failed') })
+  await toAskTurn($, h)
+  await typed($, LONG, 'ask1')
+  await h.clock.settle()
+  await toCompaction($, h)
+  const t = h.plain()
+  const toast = t.indexOf(`toast:Held message not delivered: ${LONG.slice(0, 60)}`)
+  expect(toast).toBeGreaterThan(t.indexOf(`submit:user:${LONG}`))
+  const err = t.findIndex(x => x.startsWith('log:auto-compact error: '))
+  expect(err).toBeGreaterThan(toast) // ref 2.5 fail: the log line, then handler.error's toast
+  expect(t.findIndex(x => x.startsWith('toast:Auto-compact error: '))).toBeGreaterThan(err)
+})
+
+test('t18 a refused replay is toasted and logged, with no error (ref 1.10 Failed replay; ref B.4, B.5)', async ($, on) => {
+  const h = host(on, { replay: { drop: 'a Stop stands' } })
+  await toAskTurn($, h)
+  await typed($, 'short', 'ask1')
+  await h.clock.settle()
+  await toCompaction($, h)
+  expect(h.plain().slice(-3)).toEqual([
+    'submit:user:short',
+    'toast:Held message not delivered: short',
+    'log:auto-compact: held message not sent: a Stop stands',
+  ])
+})
+
+test('t19 debug lines never carry message text (plan global constraint; design item 11)', async ($, on) => {
+  const S = 'SECRET-XYZ'
+  const h = host(on)
+  h.box.text = `${S} typed`
+  await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
+  await toAskTurn($, h)
+  await typed($, `${S} typed`, 'ask1')
+  await h.clock.settle()
+  await toCompaction($, h, `Wrote it, ${S}.\n${READY}\nMEMORY-WRITTEN: ~/.claude/CLAUDE.md: ${S} rule`)
+  await $.turn.start({ text: `${S} next message`, turnId: 't9' })
+  await $.turn.complete(end(`${S} reply\nNOT-NOW: ${S} reason`, 't9'))
+  await command($, 'now', `${S} focus`)
+  await h.clock.settle()
+  await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask2' })
+  await $.turn.complete(end(`${S} forced reply`, 'ask2'))
+  await h.clock.advance(60_000)
+  // The text was in play: it reached the host's toasts and submits.
+  expect(h.plain().filter(x => x.includes(S)).length).toBeGreaterThan(3)
+  expect(h.debug().length).toBeGreaterThan(20)
+  expect(h.debug().filter(l => l.includes(S))).toEqual([])
+})
