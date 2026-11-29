@@ -22,4 +22,4 @@ done
 cp "$SCRIPT_DIR/settings.json" "$DEST/.claude/settings.json"
 
 echo "Fixtures ready in $DEST. Run this command yourself (not run by this script):"
-echo "cd $DEST && claude --plugin-dir $REPO_ROOT --debug-file $DEST/debug.log"
+echo "cd $DEST && claude --plugin-dir $REPO_ROOT --debug-file $DEST/debug.log --settings $DEST/.claude/settings.json"
