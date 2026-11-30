@@ -2,6 +2,8 @@
 
 Follow the steps in order, in one Claude Code session. About 15 minutes. Have a second terminal window ready (called "terminal B" below). Anything marked **TYPE NOTHING** means exactly that: typing cancels or changes what you are testing.
 
+To run Parts 1 to 5 unattended instead, use `bash tests/e2e/drive.sh` (needs tmux). It types these steps in a detached tmux session, saves a pane snapshot every second, and runs the checker at the end. It uses the haiku model, so it also stands in for the Part 7 run (the checker does not judge the reply wording that Part 7 asks you to watch; read `snap-*.txt` for that). Part 6 is not automated.
+
 Write down anything odd as you go. The plain-language "you should see" lines are the pass signs.
 
 Repo path used below: `/Users/apenn/git-projects/auto-compact/auto-compact-claude`

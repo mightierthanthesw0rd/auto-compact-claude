@@ -6,6 +6,8 @@ A Claude Code plugin. It watches the size of the context. When the context passe
 
 ## Install
 
+A longer guide, with a settings walkthrough and troubleshooting, is in `INSTALL.html` (open it in a browser).
+
 From a clone of this repository:
 
 ```
@@ -80,3 +82,8 @@ Do this in any clone used to work on this plugin. Its sessions print marker line
 - A held message and a message typed during the compaction can reach the model in either order.
 - If a held message cannot be sent after the compaction, a toast shows its first 60 characters and the full text goes back in the prompt box, but only if the box is empty.
 - The plugin does nothing in non-interactive sessions (`claude -p` and the SDK).
+
+## Testing a change
+
+- Unit tests and checks: `claude plugin test .`, `tsc -p .`, `claude plugin validate . --strict`, `node tests/check-skill.mjs`, `node tests/e2e/check.test.mjs`.
+- Live end-to-end run: `bash tests/e2e/drive.sh`. It needs tmux (`brew install tmux`). It starts Claude Code on the haiku model in a throwaway folder (`/private/tmp/auto-compact-e2e-auto`) inside a detached tmux session, runs the steps of `tests/e2e/CHECKLIST.md` Parts 1 to 4, and grades the run with `tests/e2e/check.mjs` (Part 5). It takes about 2 minutes and should end with PASS for conditions 1 to 9. Pane snapshots and `check.txt` go to `/private/tmp/auto-compact-e2e-auto-out`. Run it after any change to the hooks or the handoff skill.
