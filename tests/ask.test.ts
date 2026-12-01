@@ -20,7 +20,7 @@ test('buildAsk: normal, attempt 1, no focus (ref B.1)', () => {
     'NOT-NOW: <reason>',
     'One line per memory file you wrote or changed during the handoff:',
     'MEMORY-WRITTEN: <file>: <rule>',
-    'Do not resume work after replying, and do not treat this as a go-ahead.',
+    'Do no other work in this turn, and do not treat this message as a go-ahead.',
   ].join('\n')
   expect(buildAsk({ ...ASK_BASE, mode: 'normal', attempt: 1 })).toBe(expected)
 })
@@ -38,7 +38,7 @@ test('buildAsk: normal with focus (ref B.1)', () => {
     'NOT-NOW: <reason>',
     'One line per memory file you wrote or changed during the handoff:',
     'MEMORY-WRITTEN: <file>: <rule>',
-    'Do not resume work after replying, and do not treat this as a go-ahead.',
+    'Do no other work in this turn, and do not treat this message as a go-ahead.',
   ].join('\n')
   expect(buildAsk({ ...ASK_BASE, mode: 'normal', attempt: 1, focus: 'the payment retry bug' })).toBe(expected)
 })
@@ -54,7 +54,7 @@ test('buildAsk: forced, attempt 1 (ref B.1, deviations 15)', () => {
     'NOT-NOW is not allowed in forced mode: the handoff must be written now.',
     'One line per memory file you wrote or changed during the handoff:',
     'MEMORY-WRITTEN: <file>: <rule>',
-    'Do not resume work after replying, and do not treat this as a go-ahead.',
+    'Do no other work in this turn, and do not treat this message as a go-ahead.',
   ].join('\n')
   expect(buildAsk({ ...ASK_BASE, mode: 'forced', attempt: 1 })).toBe(expected)
 })
@@ -71,7 +71,7 @@ test('buildAsk: forced, attempt 2 (ref B.1, attempt line only on attempt 2 force
     'NOT-NOW is not allowed in forced mode: the handoff must be written now.',
     'One line per memory file you wrote or changed during the handoff:',
     'MEMORY-WRITTEN: <file>: <rule>',
-    'Do not resume work after replying, and do not treat this as a go-ahead.',
+    'Do no other work in this turn, and do not treat this message as a go-ahead.',
   ].join('\n')
   expect(buildAsk({ ...ASK_BASE, mode: 'forced', attempt: 2 })).toBe(expected)
 })
@@ -89,7 +89,7 @@ test('buildAsk: forced, attempt 2, with focus: Attempt line before Focus line (r
     'NOT-NOW is not allowed in forced mode: the handoff must be written now.',
     'One line per memory file you wrote or changed during the handoff:',
     'MEMORY-WRITTEN: <file>: <rule>',
-    'Do not resume work after replying, and do not treat this as a go-ahead.',
+    'Do no other work in this turn, and do not treat this message as a go-ahead.',
   ].join('\n')
   expect(buildAsk({ ...ASK_BASE, mode: 'forced', attempt: 2, focus: 'the payment retry bug' })).toBe(expected)
 })
@@ -106,14 +106,14 @@ test('buildAsk: tokens null prints unknown (ref B.1)', () => {
     'NOT-NOW: <reason>',
     'One line per memory file you wrote or changed during the handoff:',
     'MEMORY-WRITTEN: <file>: <rule>',
-    'Do not resume work after replying, and do not treat this as a go-ahead.',
+    'Do no other work in this turn, and do not treat this message as a go-ahead.',
   ].join('\n')
   expect(buildAsk({ mode: 'normal', attempt: 1, tokens: null, softThreshold: 150000, hardThreshold: 300000 })).toBe(expected)
 })
 
 test('buildCompactInstructions: without a folder (ref B.2, audit entry 1a)', () => {
   const expected = [
-    'After compaction the session is given the paths of a handoff snapshot and of the session rules, and reads both files from disk, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead.',
+    'After compaction the session is given the paths of a handoff snapshot and of the session rules, and reads both files from disk, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead the user did not give; if they gave one for work not yet finished, quote their words and say what it covers.',
   ].join('\n')
   expect(buildCompactInstructions()).toBe(expected)
 })
@@ -121,7 +121,7 @@ test('buildCompactInstructions: without a folder (ref B.2, audit entry 1a)', () 
 test('buildCompactInstructions: with a folder (ref B.2, audit entry 1a)', () => {
   const dir = '/scratch/auto-compact'
   const expected = [
-    'After compaction the session is given the paths of a handoff snapshot and of the session rules, and reads both files from disk, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead. End the summary with this line, verbatim: "If no line starting [auto-compact] handoff.md is in your context, read /scratch/auto-compact/session-rules.md, then /scratch/auto-compact/handoff.md, before acting."',
+    'After compaction the session is given the paths of a handoff snapshot and of the session rules, and reads both files from disk, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead the user did not give; if they gave one for work not yet finished, quote their words and say what it covers. End the summary with this line, verbatim: "If no line starting [auto-compact] handoff.md is in your context, read /scratch/auto-compact/session-rules.md, then /scratch/auto-compact/handoff.md, before acting."',
   ].join('\n')
   expect(buildCompactInstructions(dir)).toBe(expected)
 })

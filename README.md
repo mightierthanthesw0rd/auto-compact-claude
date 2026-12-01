@@ -2,7 +2,7 @@
 
 ## What it does
 
-A Claude Code plugin. It watches the size of the context. When the context passes a threshold, it asks Claude to write a handoff file, compacts the session, and points the new session at the handoff. Claude does not resume work after compaction without a go-ahead.
+A Claude Code plugin. It watches the size of the context. When the context passes a threshold, it asks Claude to write a handoff file, compacts the session, and points the new session at the handoff. After compaction Claude carries on only with work you already gave it the go-ahead for; anything else waits for you.
 
 ## Install
 

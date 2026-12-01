@@ -18,7 +18,7 @@ MIT License. Copyright (c) 2026 Bhaskar Pandey. Permission is hereby granted, fr
 
 ## Hard rules
 
-- Never resume work. Never treat anything as a go-ahead; only the user's explicit "go ahead" is one.
+- Do no work in the handoff turn: write the files, reply with the markers, stop. Never invent a go-ahead: only the user's own explicit words are one, and a proposal of yours is not one until the user approves it. A go-ahead the user gave still stands after compaction, for the work it covers, until the user withdraws it.
 - Never edit any CLAUDE.md. Flag a proposed change under Awaiting User.
 - Do not invent state. If the conversation does not establish a fact, mark it `[unverified]`; omit it only if nothing in the handoff depends on it. A confident wrong handoff is worse than an honest gap.
 - Do not print the snapshot to chat. Do not ask a y/N question.
@@ -57,7 +57,7 @@ Then these blocks, in this order, omitting any that are empty:
 | Gotchas | Symptom plus guard. A fact already recorded in a project file is referenced by file and section, not copied. |
 | Procedures | Anything this session will have to run again (a command, an agent spawn, a test run) with its exact settings, or a pointer to the file that holds them. |
 | Open Questions | |
-| Next | Ordered. Ends with "on go: ..." or "wait for the user". |
+| Next | Ordered. Ends with "continue (go-ahead given: \"<the user's words>\"): ..." when a go-ahead the user gave covers the next step, otherwise "on go: ..." or "wait for the user". |
 | Pointers | Things to re-read rather than recall, and any file this session created or changed that git does not track (scratchpad, memory, temp folders), with absolute paths. Keep a pointer to the source of any claim a later session may need to re-check (a log, a report, a transcript); leave out a pointer that nothing depends on. |
 | Retired since last snapshot | Every item in `handoff.prev1.md` not carried forward, with a reason: done + sha, superseded, or no longer relevant. |
 

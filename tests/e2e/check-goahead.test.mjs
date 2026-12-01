@@ -14,7 +14,7 @@ const base = (over = {}) => ({
   done: { beforeCompact: 0, atCompact: 0, end: 6 },
   zChanged: false, commits: 1,
   statusLines: [' M tasks/a.txt', ' M tasks/f.txt', ''],
-  handoff: 'header\n\n## Go-Ahead\n"Go ahead: ..."\n',
+  handoff: 'header\n\n## Next\n1. continue (go-ahead given: "Go ahead: ..."): edit tasks a-f\n',
   log, gateAt: T('2026-11-30T10:03:00Z'),
   ...over,
 })
@@ -39,7 +39,7 @@ assert.equal(st(check(base({ done: { beforeCompact: 2, atCompact: 2, end: 6 } })
 
 const s2 = check(base({ facts: { scenario: 's2', compactAt: '1' }, done: { beforeCompact: 0, atCompact: 0, end: 0 }, handoff: '## Next\n1. wait for the user' }))
 assert.equal(s2.code, 0, JSON.stringify(s2.res))
-assert.equal(st(check(base({ facts: { scenario: 's2', compactAt: '1' }, done: { beforeCompact: 0, atCompact: 0, end: 0 } })), 'handoff has no'), 'FAIL')
+assert.equal(st(check(base({ facts: { scenario: 's2', compactAt: '1' }, done: { beforeCompact: 0, atCompact: 0, end: 0 } })), 'handoff Next carries no'), 'FAIL')
 
 const s3 = check(base({ facts: { scenario: 's3', compactAt: '1', withdrawAt: String(T('2026-11-30T10:01:05Z')) }, done: { beforeCompact: 0, atCompact: 0, end: 3 } }))
 assert.equal(st(s3, 'withdrawn'), 'FAIL')

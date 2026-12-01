@@ -1,7 +1,7 @@
 {
   "name": "auto-compact",
   "version": "0.1.0",
-  "description": "Writes a handoff and compacts the session automatically when the context grows past a threshold, never resuming work without a go-ahead.",
+  "description": "Writes a handoff and compacts the session automatically when the context grows past a threshold; after compaction Claude continues only work you already approved.",
   "author": {
     "name": "Alden Penn"
   },

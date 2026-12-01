@@ -167,7 +167,7 @@
   <!-- Outcomes. -->
   <g text-anchor="middle">
     <g><rect x="616" y="436" width="144" height="72" rx="8" stroke-width="1.5" stroke-dasharray="3,3" style="fill: var(--bg); stroke: var(--muted)"/><rect x="624" y="442" width="40" height="12" rx="2" fill="none" style="stroke: var(--muted); stroke-opacity: 0.5"/><text x="644" y="451" font-size="7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--muted)">STOPPED</text><text x="688" y="475" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" style="fill: var(--fg)">Paused</text><text x="688" y="492" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--muted)">/auto-compact:pause</text><text x="688" y="503" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--muted)">to resume</text></g>
-    <g><rect x="784" y="436" width="152" height="72" rx="8" style="fill: var(--bg); stroke: var(--accent)"/><rect x="784" y="436" width="152" height="72" rx="8" style="fill: var(--accent); fill-opacity: 0.08"/><rect x="792" y="442" width="24" height="12" rx="2" fill="none" style="stroke: var(--accent); stroke-opacity: 0.6"/><text x="804" y="451" font-size="7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--accent)">OK</text><text x="860" y="475" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" style="fill: var(--fg)">Resumed</text><text x="860" y="492" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--muted)">reads handoff.md</text><text x="860" y="503" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--muted)">waits for go-ahead</text></g>
+    <g><rect x="784" y="436" width="152" height="72" rx="8" style="fill: var(--bg); stroke: var(--accent)"/><rect x="784" y="436" width="152" height="72" rx="8" style="fill: var(--accent); fill-opacity: 0.08"/><rect x="792" y="442" width="24" height="12" rx="2" fill="none" style="stroke: var(--accent); stroke-opacity: 0.6"/><text x="804" y="451" font-size="7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--accent)">OK</text><text x="860" y="475" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" style="fill: var(--fg)">Resumed</text><text x="860" y="492" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--muted)">reads handoff.md</text><text x="860" y="503" font-size="9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" style="fill: var(--muted)">approved work only</text></g>
   </g>
 </svg>
 </div>
@@ -182,7 +182,7 @@
   <li>compacts the session;</li>
   <li>adds two <code>[auto-compact]</code> lines after the compaction. They point the new context at <code>handoff.md</code> and <code>session-rules.md</code>, and Claude reads both before acting.</li>
 </ol>
-<p>Claude does not resume work after a compaction unless you tell it to go ahead. A message you type while the plugin is compacting is held and sent after the compaction.</p>
+<p>After a compaction, Claude carries on only with work you already told it to do. Anything else waits for you. A message you type while the plugin is compacting is held and sent after the compaction.</p>
 
 <h2 id="install">2. Install</h2>
 <p><strong>You need:</strong> Claude Code in a terminal; <code>node</code> on your <code>PATH</code> (the hook that runs after a compaction is a Node script); and a copy of this repository folder on your machine.</p>
@@ -267,7 +267,7 @@
   <li><strong>The session compacts.</strong> About one second after the reply, the compaction runs. When it finishes, a toast says <code>Auto-compacted 310942 -&gt; …</code>. Log: <code>kind=compact result=done</code>. The "after" number in the toast is lower than the real size of the new context. The first reply after the compaction shows the real size.</li>
   <li><strong>The pointer lines are added.</strong> The new context gets two lines that start with <code>[auto-compact] session-rules.md (…)</code> and <code>[auto-compact] handoff.md (…)</code>. Claude reads both files before doing anything.</li>
   <li><strong>Held messages are sent.</strong> Log: <code>kind=send what=replay result=started</code>.</li>
-  <li><strong>Claude waits for you.</strong> It does not pick up the old task without a go-ahead from you.</li>
+  <li><strong>Claude carries on only with what you approved.</strong> Approved work continues when something prompts Claude: your next message, or a background job finishing. Nothing prompts it on its own, so after a forced compaction partway through work it stays idle until you type. Anything you did not approve waits for you.</li>
 </ol>
 
 <h2 id="commands">6. Commands</h2>
@@ -442,7 +442,7 @@ grep ' dbg id=' &lt;path&gt; | grep -E 'load=1|kind=(send|stat|compact)'   # the
 <dl>
   <dt>Signs</dt><dd>Claude doesn't seem to know what it was doing, or it carries on with work without asking.</dd>
   <dt>Diagnose</dt><dd>Ask Claude: "Quote every line in your context that starts with [auto-compact]." You should get two lines, one for <code>session-rules.md</code> and one for <code>handoff.md</code>. If they are missing, the hook that runs after a compaction did not run. It is a Node script (<code>hooks/inject-hook.mjs</code>), so check that <code>node</code> is on the <code>PATH</code> Claude Code sees. If the lines are there, open <code>handoff.md</code> and check whether it holds the state you expected.</dd>
-  <dt>Fix</dt><dd>Tell Claude to read the two files named in the pointer lines. If the handoff itself is thin, an earlier copy is in <code>handoff.prev1.md</code>. Any go-ahead must come from you, so a session that resumed on its own is a finding against the handoff skill.</dd>
+  <dt>Fix</dt><dd>Tell Claude to read the two files named in the pointer lines. If the handoff itself is thin, an earlier copy is in <code>handoff.prev1.md</code>. A session may carry on only with work you approved before the compaction; one that starts anything else on its own is a finding against the handoff skill.</dd>
 </dl>
 </div>
 
