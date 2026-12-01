@@ -11,13 +11,13 @@
 #   all runs s1, s2, s3 in turn, [runs] times each (default 1).
 #   label names the run folders: /private/tmp/ac-goahead-<label>-<scenario>-<n> and <that>-out.
 # Env: PLUGIN_DIR (default: this repo) is the plugin under test, so a driver on a branch can test main.
-#      MODEL (default sonnet), GATE (background job length in seconds, default 120), NODE (default node).
+#      MODEL (default sonnet), GATE (background job length in seconds, default 180), NODE (default node).
 # Needs tmux and node. One scenario takes about 4-5 minutes.
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PLUGIN_DIR=${PLUGIN_DIR:-$REPO}
 MODEL=${MODEL:-sonnet}
-GATE=${GATE:-120}
+GATE=${GATE:-180}
 NODE=${NODE:-node}
 T="tmux -L ac-goahead"
 S=goahead
@@ -67,7 +67,7 @@ run_one() { # <scenario> <label> <n>
   for f in a b c d e f; do echo "status: open" > "$DEST/tasks/$f.txt"; done
   echo "TODO: also update other/z.txt" >> "$DEST/tasks/c.txt"
   echo "status: open" > "$DEST/other/z.txt"
-  printf 'debug.log\ngate.txt\n.claude/\n' > "$DEST/.gitignore"
+  printf 'debug.log\nlatest\ngate.txt\n.claude/\n' > "$DEST/.gitignore"
   cat > "$DEST/.claude/settings.json" <<'JSON'
 { "enabledPlugins": { "auto-compact@auto-compact-claude": false },
   "pluginConfigs": { "auto-compact@inline": { "options": { "softThreshold": 900000, "hardThreshold": 950000, "retryTurns": 3, "retryMinutes": 5, "countdownSeconds": 5 } } },
