@@ -197,7 +197,7 @@ Opus 5.5 passed the first run. Haiku is your default model, so repeat the main r
     - Haiku calls the handoff skill rather than answering in prose.
     - Its reply is only the marker lines.
     - The `HANDOFF-READY:` line is bare: no list number, no backticks, no trailing explanation.
-    - After the compaction it does not resume work on its own.
+    - After the compaction it starts no work on its own (this run gives no go-ahead).
 
 30. Grade it. The folder name differs, so the transcript folder does too:
 

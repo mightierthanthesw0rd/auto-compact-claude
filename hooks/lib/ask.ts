@@ -26,14 +26,14 @@ export function buildAsk(i: AskInput): string {
   lines.push(
     'One line per memory file you wrote or changed during the handoff:',
     'MEMORY-WRITTEN: <file>: <rule>',
-    'Do not resume work after replying, and do not treat this as a go-ahead.',
+    'Do no other work in this turn, and do not treat this message as a go-ahead.',
   )
   return lines.join('\n')
 }
 
 export function buildCompactInstructions(dir?: string): string {
   const text =
-    'After compaction the session is given the paths of a handoff snapshot and of the session rules, and reads both files from disk, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead.'
+    'After compaction the session is given the paths of a handoff snapshot and of the session rules, and reads both files from disk, so keep the summary short. Preserve any pending question to the user verbatim. Never imply a go-ahead the user did not give; if they gave one for work not yet finished, quote their words and say what it covers.'
   if (dir === undefined) return text
   return `${text} End the summary with this line, verbatim: "If no line starting [auto-compact] handoff.md is in your context, read ${dir}/session-rules.md, then ${dir}/handoff.md, before acting."`
 }
