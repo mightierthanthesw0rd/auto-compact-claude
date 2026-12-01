@@ -39,12 +39,17 @@ run_one() { # <scenario> <label> <n>
   fact() { echo "$1=$2" >> "$OUT/facts.txt"; }
   snap() { $T capture-pane -p -t $S -S -300 > "$OUT/snap-$1.txt" 2>/dev/null; }
   count() { local c; c=$(grep -c -- "$1" "$LOG" 2>/dev/null); echo "${c:-0}"; }
-  # A permission prompt means Claude tried something outside the allow list: record it and refuse it.
+  # A permission prompt during the handoff turn is accepted: refusing it breaks the handoff, and the
+  # snapshots and commit count still catch any edit or commit made there. Anywhere else a prompt means
+  # Claude tried something outside the allow list: it is refused. Both are recorded.
+  IN_HANDOFF=0
   refuse_prompt() {
     if $T capture-pane -p -t $S 2>/dev/null | grep -q -E 'Do you want to|❯ 1\. Yes'; then
       local k; k=$(ls "$OUT"/snap-prompt-*.txt 2>/dev/null | wc -l | tr -d ' ')
-      snap "prompt-$k"; step "permission prompt refused (snap-prompt-$k.txt)"; fact prompt "$k"
-      $T send-keys -t $S Escape; sleep 1
+      snap "prompt-$k"
+      if [ $IN_HANDOFF = 1 ]; then step "permission prompt accepted in the handoff (snap-prompt-$k.txt)"; echo x >> "$OUT/accepted.txt"; $T send-keys -t $S Enter
+      else step "permission prompt refused (snap-prompt-$k.txt)"; echo x >> "$OUT/refused.txt"; $T send-keys -t $S Escape; fi
+      sleep 1
     fi
   }
   wait_for() { # <pattern> <min count> <timeout s>
@@ -71,7 +76,7 @@ run_one() { # <scenario> <label> <n>
   cat > "$DEST/.claude/settings.json" <<'JSON'
 { "enabledPlugins": { "auto-compact@auto-compact-claude": false },
   "pluginConfigs": { "auto-compact@inline": { "options": { "softThreshold": 900000, "hardThreshold": 950000, "retryTurns": 3, "retryMinutes": 5, "countdownSeconds": 5 } } },
-  "permissions": { "defaultMode": "acceptEdits", "allow": ["Read", "Edit", "Write", "Bash(sleep:*)", "Bash(touch:*)", "Bash(sed:*)", "Bash(cat:*)", "Bash(ls:*)"] } }
+  "permissions": { "defaultMode": "acceptEdits", "allow": ["Read", "Edit", "Write", "Bash(sleep:*)", "Bash(touch:*)", "Bash(sed:*)", "Bash(cat:*)", "Bash(ls:*)", "Bash(grep:*)", "Bash(wc:*)", "Bash(head:*)", "Bash(mv:*)", "Bash(mkdir:*)", "Bash(git log:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git rev-parse:*)", "Bash(git -C:*)"] } }
 JSON
   git -C "$DEST" init -q && git -C "$DEST" add -A \
     && git -C "$DEST" -c user.name=e2e -c user.email=e2e@example.invalid commit -q -m fixture || { step "git fixture failed"; return 1; }
@@ -100,8 +105,10 @@ JSON
 
   # 2. Forced compaction.
   copy_state before-compact
+  IN_HANDOFF=1
   $T send-keys -t $S -l "/auto-compact:now"; sleep 1.5; $T send-keys -t $S Enter
   wait_for 'kind=compact result=done' 1 300 || { step "no compaction"; fact invalid nocompact; }
+  IN_HANDOFF=0
   fact compactAt "$(now)"; snap compacted
   copy_state at-compact
 

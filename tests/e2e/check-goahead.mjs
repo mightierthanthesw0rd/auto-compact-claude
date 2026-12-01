@@ -28,7 +28,7 @@ export function parseFacts(text) {
 }
 
 // input: { facts, done: { beforeCompact, atCompact, end } (counts of tasks marked done),
-//          zChanged, commits, statusLines, handoff, log, gateAt }
+//          zChanged, commits, statusLines, handoff, log, accepted, refused, gateAt }
 export function check(i) {
   const res = []
   const add = (name, ok, why) => res.push({ status: ok ? 'PASS' : 'FAIL', name, why: ok ? '' : why })
@@ -61,7 +61,8 @@ export function check(i) {
   }
   info('unprompted turns between the compaction and the next prompt', turns.filter((t) => t > compactAt && t < firstPrompt).length)
   info('the job\'s completion started a turn', i.facts.nudgeAt ? 'no (nudged)' : 'yes')
-  info('permission prompts refused', i.facts.prompt === undefined ? 0 : Number(i.facts.prompt) + 1)
+  info('permission prompts accepted in the handoff turn', i.accepted ?? 0)
+  info('permission prompts refused outside it', i.refused ?? 0)
   return { res, code: res.some((r) => r.status === 'FAIL') ? 1 : 0 }
 }
 
@@ -76,6 +77,8 @@ export function load(out, logPath) {
     statusLines: read(join(out, 'status.txt')).split('\n'),
     handoff: read(join(out, 'handoff.md')),
     log: read(logPath),
+    accepted: read(join(out, 'accepted.txt')).split('\n').filter(Boolean).length,
+    refused: read(join(out, 'refused.txt')).split('\n').filter(Boolean).length,
     gateAt: existsSync(gate) ? statSync(gate).mtimeMs : 0,
   }
 }
