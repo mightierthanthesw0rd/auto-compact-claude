@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, FsStat, Register, Timer } from 'claude-code'
+import type { EngineInterface, FsStat, Register, SessionCompactResult, Timer } from 'claude-code'
 
 import { buildAsk, buildCompactInstructions } from './lib/ask'
 import { PLUGIN_VERSION } from './lib/constants'
@@ -31,6 +31,9 @@ let handoffDir: string | null = null
 // False after a session.start that says no person is at the prompt (-p, SDK). Then a hook runs only while a surface is
 // attached (Claude Code Desktop); otherwise it passes through (docs/deviations.md entries 13 and 21).
 let interactive = true
+// Set while this plugin's /compact runs in a session that refuses `$.session.compact` (an SDK host such as Claude Code
+// Desktop: entry 21); the session.compact hook stores the engine's result in it.
+let viaCommand: { result?: SessionCompactResult } | null = null
 // Four hex characters, new on each load: every debug line carries it (design item 11).
 let loadId = '0000'
 
@@ -106,13 +109,30 @@ async function countdownDone($: Api): Promise<void> {
 
 // A rejection (a turn is running) is logged and becomes `{ rejected: true, message }`; the reducer
 // retries at the next turn end, and the third in one run is a handler failure (R17).
+// An SDK host refuses `$.session.compact` ("compaction here runs inside a turn (a /compact prompt)"), so there the
+// plugin runs /compact itself, as if typed, and reads the outcome the session.compact hook saw (entry 21).
+// Rejects when the command is refused, or when it ran but no compaction of the main conversation was seen.
+async function compactViaCommand($: Api, instructions: string): Promise<SessionCompactResult> {
+  const run: { result?: SessionCompactResult } = {}
+  viaCommand = run
+  try {
+    const out = await $.command.run({ command: 'compact', args: instructions })
+    if (run.result === undefined) throw new Error(`/compact ran but did not compact: ${out.text ?? 'no output'}`)
+    return run.result
+  } finally {
+    viaCommand = null
+  }
+}
+
 async function compactNow($: Api): Promise<void> {
   try {
     // extended hold (docs/deviations.md)
     await dispatch($, { type: 'compact.called' })
     let result: CompactOutcome
     try {
-      const out = await $.session.compact({ instructions: buildCompactInstructions(handoffDir ?? undefined) })
+      const instructions = buildCompactInstructions(handoffDir ?? undefined)
+      // The REPL compacts directly, as before; a session with no person at the prompt goes through /compact.
+      const out = interactive ? await $.session.compact({ instructions }) : await compactViaCommand($, instructions)
       result =
         typeof out.skip === 'string' ? { skip: out.skip } : { tokensBefore: out.tokensBefore, tokensAfter: out.tokensAfter }
     } catch (err) {
@@ -466,6 +486,13 @@ export const register: Register = (on, options) => {
       return { drop: HOLD_REASON }
     }
     return next(e)
+  })
+
+  // Observes a compaction of the main conversation while this plugin's /compact runs (compactViaCommand); changes nothing.
+  on('session.compact', async (_$, e, next) => {
+    const r = await next(e)
+    if (viaCommand !== null && e.agentId === undefined && e.trigger !== 'precompute') viaCommand.result = r
+    return r
   })
 
   on('session.end', async ($, e, next) => {

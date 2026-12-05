@@ -28,6 +28,8 @@ type Opts = {
   replay?: Submit // how the stand-in answers a replay (asUser) submit
   filled?: boolean[]
   surfaces?: RenderSurface[] | Error // what $.session.surfaces() answers; default none (a plain -p or SDK run)
+  compactCommand?: Error | 'nothing' // how the stand-in's /compact goes; default: it compacts
+  engine?: Engine // the test's engine: the stand-in's /compact raises session.compact through it
 }
 
 type Host = {
@@ -81,7 +83,16 @@ function host(on: On, o: Opts = {}): Host {
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
-  on('command.run', () => ({ text: 'passed to the host' }))
+  on('command.run', async (_$, e) => {
+    if (e.command !== 'compact') return { text: 'passed to the host' }
+    // The stand-in's /compact: what Claude Code does, a compaction with the typed text as its instructions.
+    trace.push('command:compact')
+    if (o.compactCommand instanceof Error) throw o.compactCommand
+    if (o.compactCommand === 'nothing') return { text: 'Not enough messages to compact.' }
+    if (o.engine === undefined) throw new Error('stand-in /compact needs opts.engine')
+    await o.engine.session.compact({ trigger: 'manual', instructions: e.args, messages: SUMMARY })
+    return { text: 'Compacted' }
+  })
   on('session.surfaces', () => {
     trace.push('surfaces')
     if (o.surfaces instanceof Error) throw o.surfaces
@@ -487,14 +498,44 @@ test('t17 non-interactive session: no ask, banner, toast or event line (docs/dev
 })
 
 test('t17 Claude Code Desktop: not interactive at start, but a surface is attached, so the mod runs (entry 21)', async ($, on) => {
-  const h = host(on, { surfaces: ['desktop'] })
+  const h = host(on, { surfaces: ['desktop'], engine: $ })
   await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
   await toAskTurn($, h)
   expect(lastAsk(h)).toContain('[auto-compact ask]')
   await toCompaction($, h)
+  // An SDK host refuses $.session.compact, so the plugin runs /compact with its instructions.
+  expect(h.trace).toContain('command:compact')
   expect(h.compacts).toHaveLength(1)
+  expect(h.compacts[0]).toContain('handoff snapshot')
   expect(h.toasts()).toContain('Auto-compacted 250000 -> 20000')
   expect(await command($, 'pause')).not.toEqual({ text: 'passed to the host' }) // the commands run too
+})
+
+test('t17 Claude Code Desktop: a refused /compact is a rejected compaction (entry 21)', async ($, on) => {
+  const h = host(on, { surfaces: ['desktop'], compactCommand: new Error('past a host limit') })
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(h.compacts).toHaveLength(0)
+  expect(h.debug().find(l => l.includes('kind=compact'))).toContain('result=rejected')
+})
+
+test('t17 Claude Code Desktop: /compact that ran but did not compact is rejected (entry 21)', async ($, on) => {
+  const h = host(on, { surfaces: ['desktop'], compactCommand: 'nothing', engine: $ })
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(h.compacts).toHaveLength(0)
+  expect(h.debug().find(l => l.includes('kind=compact'))).toContain('did not compact: Not enough messages')
+})
+
+test('t17 the REPL still compacts directly, never through /compact (entry 21)', async ($, on) => {
+  const h = host(on, { surfaces: ['terminal'] })
+  await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  expect(h.trace).not.toContain('command:compact')
+  expect(h.compacts).toHaveLength(1)
 })
 
 test('t17 the surface check failing counts as no surface: every hook passes through (entry 21)', async ($, on) => {
