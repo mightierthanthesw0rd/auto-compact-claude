@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, FsStat, Register, Timer } from 'claude-code'
+import type { EngineInterface, FsStat, Register, SessionCompactResult, Timer } from 'claude-code'
 
 import { buildAsk, buildCompactInstructions } from './lib/ask'
 import { PLUGIN_VERSION } from './lib/constants'
@@ -28,8 +28,12 @@ let current: State = initialState()
 let timers: Timer[] = []
 // The folder of the last verified handoff, for the pointer line in the compact instructions (R13).
 let handoffDir: string | null = null
-// False after a session.start that says no person is at the prompt (-p, SDK): every hook then passes through (docs/deviations.md).
+// False after a session.start that says no person is at the prompt (-p, SDK). Then a hook runs only while a surface is
+// attached (Claude Code Desktop); otherwise it passes through (docs/deviations.md entries 13 and 21).
 let interactive = true
+// Set while this plugin's /compact runs in a session that refuses `$.session.compact` (an SDK host such as Claude Code
+// Desktop: entry 21); the session.compact hook stores the engine's result in it.
+let viaCommand: { result?: SessionCompactResult } | null = null
 // Four hex characters, new on each load: every debug line carries it (design item 11).
 let loadId = '0000'
 
@@ -37,6 +41,18 @@ function dirname(path: string): string {
   const cut = path.lastIndexOf('/')
   if (cut > 0) return path.slice(0, cut)
   return cut === 0 ? '/' : '.'
+}
+
+// Whether someone can see the session: the REPL, or a run with a surface attached. Claude Code Desktop drives the
+// session through the SDK, so session.start says not interactive there, but the app attaches its surface; a plain -p
+// or SDK run has none (entry 21). Asked on each hook, since a surface attaches after start. Never throws.
+async function active($: Api): Promise<boolean> {
+  if (interactive) return true
+  try {
+    return (await $.session.surfaces()).length > 0
+  } catch {
+    return false
+  }
 }
 
 // Never throws: it is also used outside a guard, and `String` throws on a null-prototype object.
@@ -93,13 +109,30 @@ async function countdownDone($: Api): Promise<void> {
 
 // A rejection (a turn is running) is logged and becomes `{ rejected: true, message }`; the reducer
 // retries at the next turn end, and the third in one run is a handler failure (R17).
+// An SDK host refuses `$.session.compact` ("compaction here runs inside a turn (a /compact prompt)"), so there the
+// plugin runs /compact itself, as if typed, and reads the outcome the session.compact hook saw (entry 21).
+// Rejects when the command is refused, or when it ran but no compaction of the main conversation was seen.
+async function compactViaCommand($: Api, instructions: string): Promise<SessionCompactResult> {
+  const run: { result?: SessionCompactResult } = {}
+  viaCommand = run
+  try {
+    const out = await $.command.run({ command: 'compact', args: instructions })
+    if (run.result === undefined) throw new Error(`/compact ran but did not compact: ${out.text ?? 'no output'}`)
+    return run.result
+  } finally {
+    viaCommand = null
+  }
+}
+
 async function compactNow($: Api): Promise<void> {
   try {
     // extended hold (docs/deviations.md)
     await dispatch($, { type: 'compact.called' })
     let result: CompactOutcome
     try {
-      const out = await $.session.compact({ instructions: buildCompactInstructions(handoffDir ?? undefined) })
+      const instructions = buildCompactInstructions(handoffDir ?? undefined)
+      // The REPL compacts directly, as before; a session with no person at the prompt goes through /compact.
+      const out = interactive ? await $.session.compact({ instructions }) : await compactViaCommand($, instructions)
       result =
         typeof out.skip === 'string' ? { skip: out.skip } : { tokensBefore: out.tokensBefore, tokensAfter: out.tokensAfter }
     } catch (err) {
@@ -401,7 +434,7 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (!interactive) return next(e)
+    if (!(await active($))) return next(e)
     const answer: unknown = e.answer
     debug($, () =>
       formatAdapterLine(loadId, 'turn', {
@@ -428,7 +461,7 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (!interactive) return next(e)
+    if (!(await active($))) return next(e)
     try {
       await dispatch($, {
         type: 'turn.start',
@@ -447,7 +480,7 @@ export const register: Register = (on, options) => {
   // (dropped here, replayed when the run ends).
   // Decision 38: the held text is then taken out of the prompt box if it is still there.
   on('prompt.submit', async ($, e, next) => {
-    if (!interactive) return next(e)
+    if (!(await active($))) return next(e)
     if (await screenPrompt($, e)) {
       clearHeldLater($, e.text)
       return { drop: HOLD_REASON }
@@ -455,8 +488,15 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // Observes a compaction of the main conversation while this plugin's /compact runs (compactViaCommand); changes nothing.
+  on('session.compact', async (_$, e, next) => {
+    const r = await next(e)
+    if (viaCommand !== null && e.agentId === undefined && e.trigger !== 'precompute') viaCommand.result = r
+    return r
+  })
+
   on('session.end', async ($, e, next) => {
-    if (!interactive) return next(e)
+    if (!(await active($))) return next(e)
     try {
       // After a /clear or a resume the process goes on under another session: start fresh.
       if (e.reason === 'clear' || e.reason === 'resume') {
@@ -469,12 +509,12 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: COMMANDS.now }, ($, e, next) => (interactive ? runNow($, e.args) : next(e)))
-  on('command.run', { command: COMMANDS.pause }, ($, e, next) => (interactive ? runPause($) : next(e)))
+  on('command.run', { command: COMMANDS.now }, async ($, e, next) => ((await active($)) ? runNow($, e.args) : next(e)))
+  on('command.run', { command: COMMANDS.pause }, async ($, e, next) => ((await active($)) ? runPause($) : next(e)))
 
   // The band above the prompt: the banner, then one row per memory notice (spec 4.15, route b).
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (!interactive) return next(e)
+    if (!(await active($))) return next(e)
     const banner = await read($, bannerAtom)
     const notices = await read($, noticesAtom)
     if (e.props.hasSurvey || (banner === null && notices.length === 0)) return next(e)

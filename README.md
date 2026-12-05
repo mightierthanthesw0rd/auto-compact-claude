@@ -56,7 +56,7 @@ The plugin writes `dbg id=...` lines to the debug log. Turn the log on with one 
 
 The load line in the log shows the options in effect, after defaults are applied.
 
-Claude Desktop has no documented debug file, and no documented way to turn the debug log on. Until that is confirmed, debug the plugin from the CLI (`claude --desktop` also accepts the `--debug` flags, untested here).
+The plugin works in Claude Code Desktop too, but Desktop has no documented debug file, and no documented way to turn the debug log on. Debug the plugin from the CLI (`claude --desktop` also accepts the `--debug` flags, untested here).
 
 ## Turning it off for one repository
 
@@ -81,7 +81,7 @@ Do this in any clone used to work on this plugin. Its sessions print marker line
 - Held messages are thrown away on `/clear`, on a resume, and on a plugin reload.
 - A held message and a message typed during the compaction can reach the model in either order.
 - If a held message cannot be sent after the compaction, a toast shows its first 60 characters and the full text goes back in the prompt box, but only if the box is empty.
-- The plugin does nothing in non-interactive sessions (`claude -p` and the SDK).
+- The plugin does nothing where no screen is attached (`claude -p` and SDK scripts). It does run in Claude Code Desktop, which drives Claude Code through the SDK but attaches a screen; there it compacts by running `/compact` itself, because the host refuses the plugin's direct compaction call in SDK sessions.
 
 ## Testing a change
 
