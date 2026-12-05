@@ -1,6 +1,6 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
-import type { FsStat, On, PromptSubmitInput, SessionCompactResult } from 'claude-code'
+import type { FsStat, On, PromptSubmitInput, RenderSurface, SessionCompactResult } from 'claude-code'
 
 // Adapter tests (design item 23) against the kit's stand-in host. Expected values come from
 // ref 2.5 (with 1.x and Appendix B for exact texts) for the original behavior, and from design
@@ -27,6 +27,7 @@ type Opts = {
   compact?: Compact[]
   replay?: Submit // how the stand-in answers a replay (asUser) submit
   filled?: boolean[]
+  surfaces?: RenderSurface[] | Error // what $.session.surfaces() answers; default none (a plain -p or SDK run)
 }
 
 type Host = {
@@ -81,6 +82,11 @@ function host(on: On, o: Opts = {}): Host {
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('command.run', () => ({ text: 'passed to the host' }))
+  on('session.surfaces', () => {
+    trace.push('surfaces')
+    if (o.surfaces instanceof Error) throw o.surfaces
+    return { value: o.surfaces ?? [] }
+  })
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: TOKENS, window: 1_000_000 }, rateLimits: [] } }))
   on('fs.stat', async (_$, e) => {
     trace.push(`stat:${e.path}`)
@@ -474,10 +480,30 @@ test('t17 non-interactive session: no ask, banner, toast or event line (docs/dev
   await h.clock.advance(10_000)
   expect(await typed($, 'hello')).toEqual({ text: 'hello' })
   expect(await command($, 'now')).toEqual({ text: 'passed to the host' }) // the command hook passes through too
-  expect(h.plain()).toEqual(['submit:composer:hello'])
+  expect(h.plain().filter(x => x !== 'surfaces')).toEqual(['submit:composer:hello'])
   // The load line may appear (deviation 16); nothing else is written to debug.
   expect(h.debug()).toHaveLength(1)
   expect(fields(h.debug()[0] ?? '')).toEqual(expect.objectContaining({ load: '1', surface: '-' }))
+})
+
+test('t17 Claude Code Desktop: not interactive at start, but a surface is attached, so the mod runs (entry 21)', async ($, on) => {
+  const h = host(on, { surfaces: ['desktop'] })
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await toAskTurn($, h)
+  expect(lastAsk(h)).toContain('[auto-compact ask]')
+  await toCompaction($, h)
+  expect(h.compacts).toHaveLength(1)
+  expect(h.toasts()).toContain('Auto-compacted 250000 -> 20000')
+  expect(await command($, 'pause')).not.toEqual({ text: 'passed to the host' }) // the commands run too
+})
+
+test('t17 the surface check failing counts as no surface: every hook passes through (entry 21)', async ($, on) => {
+  const h = host(on, { surfaces: new Error('surfaces down') })
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await $.turn.complete(end('ok', 't1'))
+  await h.clock.advance(COUNTDOWN_MS)
+  expect(await command($, 'now')).toEqual({ text: 'passed to the host' })
+  expect(h.submits).toHaveLength(0)
 })
 
 test('t18 a failed replay is toasted, then the error path runs (ref 1.10 Failed replay, R21; ref B.4)', async ($, on) => {
