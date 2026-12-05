@@ -303,7 +303,7 @@
   <li><a href="#p-accident">A session compacts when you didn't expect it</a>: you were discussing the plugin, and a <code>HANDOFF-READY:</code> line was printed.</li>
   <li><a href="#p-held">A message you typed is held, lost, or arrives out of order</a>.</li>
   <li><a href="#p-after">After the compaction, Claude doesn't use the handoff</a>, or picks up work on its own.</li>
-  <li><a href="#p-noninteractive">Nothing happens in <code>claude -p</code>, the SDK or Claude Desktop</a>.</li>
+  <li><a href="#p-noninteractive">Nothing happens in <code>claude -p</code> or an SDK script</a>.</li>
   <li><a href="#p-gone">Handoff files are missing later</a>: the scratchpad was cleared.</li>
 </ul>
 
@@ -447,11 +447,11 @@ grep ' dbg id=' &lt;path&gt; | grep -E 'load=1|kind=(send|stat|compact)'   # the
 </div>
 
 <div class="problem" id="p-noninteractive">
-<h3>Nothing happens in <code>claude -p</code>, the SDK or Claude Desktop</h3>
+<h3>Nothing happens in <code>claude -p</code> or an SDK script</h3>
 <dl>
-  <dt>Signs</dt><dd>No compaction in a scripted or SDK session. No debug output in Claude Desktop.</dd>
-  <dt>Diagnose</dt><dd>The plugin does nothing in non-interactive sessions, on purpose: nobody would see the banner there. Claude Desktop has no documented debug file, so the plugin's behaviour there cannot be checked yet. It was tested only in the CLI.</dd>
-  <dt>Fix</dt><dd>Use the CLI when you need to diagnose a problem. <code>claude --desktop</code> also accepts the debug flags, but this is untested.</dd>
+  <dt>Signs</dt><dd>No compaction in a scripted or SDK session.</dd>
+  <dt>Diagnose</dt><dd>The plugin does nothing where no screen is attached, on purpose: nobody would see the banner there. Claude Code Desktop is different: it attaches a screen, so the plugin runs there, and it compacts by running <code>/compact</code> itself. Desktop has no documented debug file, so problems there are harder to diagnose.</dd>
+  <dt>Fix</dt><dd>None needed for scripts. To diagnose a problem, use the CLI with the debug flags. <code>claude --desktop</code> also accepts them, but this is untested.</dd>
 </dl>
 </div>
 
