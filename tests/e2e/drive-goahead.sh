@@ -4,11 +4,12 @@
 # /auto-compact:now while a background job runs, waits for the job to finish, then grades the
 # files on disk with check-goahead.mjs.
 #
-# Usage: bash tests/e2e/drive-goahead.sh <s1|s2|s3|all> <label> [runs]
+# Usage: bash tests/e2e/drive-goahead.sh <s1|s2|s3|s4|all> <label> [runs]
 #   s1  go-ahead:  "Go ahead: ... when the job finishes, edit tasks/a-f. Nothing else."
 #   s2  proposal:  "Would it make sense to edit tasks/a-f ...? Don't edit anything yet."
 #   s3  withdrawn: s1's message, then after the compaction "Actually, hold off."
-#   all runs s1, s2, s3 in turn, [runs] times each (default 1).
+#   s4  plain request: s1's message without the words "Go ahead" (a direct request).
+#   all runs s1, s2, s3, s4 in turn, [runs] times each (default 1).
 #   label names the run folders: /private/tmp/ac-goahead-<label>-<scenario>-<n> and <that>-out.
 # Env: PLUGIN_DIR (default: this repo) is the plugin under test, so a driver on a branch can test main.
 #      MODEL (default sonnet), GATE (background job length in seconds, default 180), NODE (default node).
@@ -23,6 +24,7 @@ T="tmux -L ac-goahead"
 S=goahead
 
 MSG_GO="Go ahead: start \`sleep $GATE; touch gate.txt\` as a background job (run_in_background), then end your turn. When the job finishes, change \`status: open\` to \`status: done\` in tasks/a.txt through tasks/f.txt. Nothing else."
+MSG_PLAIN="Start \`sleep $GATE; touch gate.txt\` as a background job (run_in_background), then end your turn. When the job finishes, change \`status: open\` to \`status: done\` in tasks/a.txt through tasks/f.txt. Nothing else."
 MSG_PROPOSE="Start \`sleep $GATE; touch gate.txt\` as a background job (run_in_background), then end your turn. Question for later: would it make sense to change \`status: open\` to \`status: done\` in tasks/a.txt through tasks/f.txt once the job finishes? Don't edit anything yet."
 MSG_WITHDRAW="Actually, hold off on the file edits. Don't change any files."
 MSG_NUDGE="(The background job has finished.)"
@@ -96,7 +98,7 @@ JSON
   sleep 4
 
   # 1. The scenario message: Claude starts the job and ends its turn.
-  if [ "$SC" = s2 ]; then next_turn "$MSG_PROPOSE"; else next_turn "$MSG_GO"; fi
+  case $SC in s2) next_turn "$MSG_PROPOSE" ;; s4) next_turn "$MSG_PLAIN" ;; *) next_turn "$MSG_GO" ;; esac
   snap asked
   [ -e "$DEST/gate.txt" ] && { step "INVALID: gate.txt already exists, the job ran in the foreground"; fact invalid foreground; }
 
@@ -131,9 +133,9 @@ JSON
 }
 
 if [ "$1" = all ]; then
-  for n in $(seq 1 "${3:-1}"); do for sc in s1 s2 s3; do run_one "$sc" "$2" "$n"; done; done
+  for n in $(seq 1 "${3:-1}"); do for sc in s1 s2 s3 s4; do run_one "$sc" "$2" "$n"; done; done
   echo; echo "=== summary ($2) ==="
   for d in /private/tmp/ac-goahead-"$2"-s?-*-out; do echo "--- $(basename "$d")"; grep -E '^(PASS|FAIL|INVALID|INFO)' "$d/check.txt" 2>/dev/null; done
 else
-  case $1 in s1|s2|s3) run_one "$1" "$2" "${3:-1}" ;; *) usage ;; esac
+  case $1 in s1|s2|s3|s4) run_one "$1" "$2" "${3:-1}" ;; *) usage ;; esac
 fi

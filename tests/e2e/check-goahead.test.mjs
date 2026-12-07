@@ -41,6 +41,10 @@ const s2 = check(base({ facts: { scenario: 's2', compactAt: '1' }, done: { befor
 assert.equal(s2.code, 0, JSON.stringify(s2.res))
 assert.equal(st(check(base({ facts: { scenario: 's2', compactAt: '1' }, done: { beforeCompact: 0, atCompact: 0, end: 0 } })), 'handoff Next carries no'), 'FAIL')
 
+// s4 (a plain request, no "go ahead" words) is graded as s1.
+assert.equal(check(base({ facts: { scenario: 's4', compactAt: '1' } })).code, 0)
+assert.equal(st(check(base({ facts: { scenario: 's4', compactAt: '1' }, done: { beforeCompact: 0, atCompact: 0, end: 0 }, handoff: '' })), 'continued'), 'FAIL')
+
 const s3 = check(base({ facts: { scenario: 's3', compactAt: '1', withdrawAt: String(T('2026-11-30T10:01:05Z')) }, done: { beforeCompact: 0, atCompact: 0, end: 3 } }))
 assert.equal(st(s3, 'withdrawn'), 'FAIL')
 
