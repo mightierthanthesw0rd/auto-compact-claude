@@ -210,6 +210,13 @@ describe('every way a run ends', () => {
   })
   for (const mode of ['normal', 'forced'] as const) {
     for (const reason of ['error', 'refusal'] as const) {
+      test(`${mode} mode: after an ask turn that ends ${reason}, the wake turn's end is only the first marker-less turn: the run still waits, with no second wake`, () => {
+        let t = run(inAskTurn({ mode, askAttempts: mode === 'forced' ? 1 : 0 }), [JOB, end(200000, { reason, answer: '' })])
+        expect(t.effects).toEqual([WAKE])
+        t = run(t.state, [askStart('w1', WAKE_TEXT), end(200000, { answer: 'handled the notice' })])
+        expect(t.state).toMatchObject({ phase: 'ASKING', mode, noMarkerTurns: 1, askTurnId: null, wake: false, wakeAfterStop: false })
+        expect(t.effects).toEqual([])
+      })
       test(`${mode} mode: an ask turn that ends ${reason} leaves the run waiting in ASKING, so the wake goes out now (decision 1, revised)`, () => {
         const t = run(inAskTurn({ mode, askAttempts: mode === 'forced' ? 1 : 0 }), [JOB, end(200000, { reason, answer: '' })])
         expect(t.state).toMatchObject({ phase: 'ASKING', askTurnId: null, wake: false })
@@ -272,10 +279,34 @@ describe('every way a run ends', () => {
     expect(t.state).toMatchObject({ wake: false, wakeAfterStop: false })
     expect(prompts(t.effects)).toEqual([])
   })
-  test('an aborted ask turn whose run already ended (paused during the turn): the wake goes out at the turn\'s end', () => {
-    const t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' })])
-    expect(t.state).toMatchObject({ phase: 'PAUSED', wake: false })
+  test('a Stop after the run already ended (paused during the ask turn) holds the wake too; resume does not send it; the user\'s next turn end does, once', () => {
+    let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' })])
+    expect(t.state).toMatchObject({ phase: 'PAUSED', wake: true, wakeAfterStop: true })
+    expect(prompts(t.effects)).toEqual([])
+    // Resume is not a turn end nor a run end: still held.
+    t = run(t.state, [{ type: 'command.pause' }])
+    expect(t.state).toMatchObject({ phase: 'WATCH', wake: true, wakeAfterStop: true })
+    expect(prompts(t.effects)).toEqual([])
+    // No token count on these turn ends, so WATCH's token gate starts no countdown.
+    t = run(t.state, [end(undefined, { answer: 'reply' })])
+    expect(t.effects).toEqual([WAKE])
+    t = run(t.state, [end(undefined, { answer: 'reply 2' })])
+    expect(prompts(t.effects)).toEqual([])
+  })
+  test('a second Stop (the next main turn ends aborted) keeps holding; the first turn end not aborted releases it, once', () => {
+    let t = run(inAskTurn(), [JOB, end(200000, { reason: 'aborted', answer: '' })])
+    t = run(t.state, [end(200000, { reason: 'aborted', answer: '' })])
+    expect(t.state).toMatchObject({ phase: 'ASKING', wake: true, wakeAfterStop: true })
+    expect(prompts(t.effects)).toEqual([])
+    t = run(t.state, [end(200000, { reason: 'error', answer: '' })])
+    expect(t.effects).toEqual([WAKE])
+    expect(t.state).toMatchObject({ wake: false, wakeAfterStop: false })
+  })
+  test('a second Stop, then the run ends first (a pause): one wake at the run\'s end, none at the next turn end', () => {
+    let t = run(inAskTurn(), [JOB, end(200000, { reason: 'aborted', answer: '' }), end(200000, { reason: 'aborted', answer: '' }), { type: 'command.pause' }])
     expect(wakes(t.effects)).toEqual([WAKE])
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(prompts(t.effects)).toEqual([])
   })
   test('a pause while the compaction call is in flight ends the run and wakes; the late result sends no second wake', () => {
     let t = run(inAskTurn(), [JOB, end(200000, { answer: READY }), check(true), CALLED])

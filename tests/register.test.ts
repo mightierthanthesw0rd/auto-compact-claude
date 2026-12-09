@@ -501,7 +501,13 @@ test('t17 non-interactive session: no ask, banner, toast or event line (docs/dev
   await h.clock.advance(10_000)
   expect(await typed($, 'hello')).toEqual({ text: 'hello' })
   expect(await command($, 'now')).toEqual({ text: 'passed to the host' }) // the command hook passes through too
-  expect(h.plain().filter(x => x !== 'surfaces')).toEqual(['submit:composer:hello'])
+  // A delivery into a running turn passes too, and no wake follows (entry 22).
+  await $.turn.start({ text: 'work', turnId: 't2' })
+  const notice = { text: 'job done', wait: false, origin: { kind: 'task-notification' as const }, turnId: 't2' }
+  expect(await $.prompt.submit(notice)).toEqual({ text: 'job done' })
+  await $.turn.complete(end('done', 't2'))
+  await h.clock.advance(60_000)
+  expect(h.plain().filter(x => x !== 'surfaces')).toEqual(['submit:composer:hello', 'submit:task-notification:job done'])
   // The load line may appear (deviation 16); nothing else is written to debug.
   expect(h.debug()).toHaveLength(1)
   expect(fields(h.debug()[0] ?? '')).toEqual(expect.objectContaining({ load: '1', surface: '-' }))
@@ -828,13 +834,34 @@ test('t28 Claude Code Desktop: the wake follows a compaction through /compact (e
   expect(h.plain().filter(x => x !== 'surfaces').slice(-2)).toEqual(['toast:Auto-compacted 250000 -> 20000', 'submit:wake'])
 })
 
-test('t29 non-interactive session with no surface: a delivery into a running turn does nothing (entries 13, 22)', async ($, on) => {
+test('t29 an ask turn that ends in error after a delivery: one plugin-framed wake at once (entry 22)', async ($, on) => {
   const h = host(on)
-  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
-  await $.turn.start({ text: 'work', turnId: 't1' })
-  expect(await delivered($, 'job done', { turnId: 't1' })).toEqual({ text: 'job done' })
-  await $.turn.complete(end('ok', 't1'))
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await $.turn.complete(end('', 'ask1', { reason: 'error' }))
+  await h.clock.settle()
+  const sent = h.submits.filter(x => x.text === buildWake())
+  expect(sent).toHaveLength(1)
+  expect(sent[0]?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
+  expect(h.compacts).toEqual([]) // the run still waits in ASKING
+  one(h, { kind: 'send', what: 'wake', result: 'started' })
+})
+
+test('t30 Stop over the ask turn after a delivery: no wake at the aborted end; one at the user\'s next turn end (entry 22)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await $.turn.complete(end('', 'ask1', { reason: 'aborted' }))
+  await h.clock.settle()
+  expect(h.trace).not.toContain('submit:wake')
+  one(h, { ev: 'turn.complete', reason: 'aborted', wake: '1', wakestop: '1' })
+  await $.turn.start({ text: 'carry on', turnId: 'u1' })
+  await $.turn.complete(end('done', 'u1'))
+  await h.clock.settle()
+  const sent = h.submits.filter(x => x.text === buildWake())
+  expect(sent).toHaveLength(1)
+  expect(sent[0]?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
+  await $.turn.complete(end('again', 'u2'))
   await h.clock.advance(60_000)
-  expect(h.plain().filter(x => x !== 'surfaces')).toEqual(['submit:task-notification:job done'])
-  expect(h.debug()).toHaveLength(1) // the load line only (deviation 16)
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(1)
 })
