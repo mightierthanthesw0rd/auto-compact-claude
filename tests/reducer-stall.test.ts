@@ -343,11 +343,75 @@ describe('a refused wake is retried once, at the next turn end that is not abort
     expect(t.state.phase).toBe('BACKOFF')
     expect(prompts(t.effects)).toEqual([])
   })
-  test('refused, then the run ends first (a pause): sent once at the run\'s end, none at the next turn end', () => {
+  test('refused, then a run end with no turn end since (a pause): kept; the next answered turn end sends it, once', () => {
     let t = run(abortedWithWake().state, [refused(1), { type: 'command.pause' }])
-    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
-    t = run(t.state, [end(undefined, { answer: 'reply' })])
     expect(prompts(t.effects)).toEqual([])
+    expect(t.state).toMatchObject({ phase: 'PAUSED', wake: true, wakeHold: true })
+    t = run(t.state, [end(undefined, { answer: 'reply' })])
+    expect(t.effects).toEqual([{ type: 'submitWake', id: 2 }])
+    t = run(t.state, [end(undefined, { answer: 'reply 2' })])
+    expect(prompts(t.effects)).toEqual([])
+  })
+  test('refused, then a handler error ends the run: kept for the next answered turn end', () => {
+    let t = run(abortedWithWake().state, [refused(1), { type: 'handler.error', message: 'boom' }])
+    expect(prompts(t.effects)).toEqual([])
+    expect(t.state).toMatchObject({ phase: 'WATCH', wake: true, wakeHold: true })
+    t = run(t.state, [end(undefined, { answer: 'reply' })])
+    expect(t.effects).toEqual([{ type: 'submitWake', id: 2 }])
+  })
+  test('a turn end that starts a countdown does not send the retry; the run carries it to the ask turn\'s end', () => {
+    // Wake 1 refused while PAUSED; resume; the user's turn end crosses the soft threshold (CFG: 150000).
+    let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' }), refused(1), { type: 'command.pause' }])
+    expect(t.state).toMatchObject({ phase: 'WATCH', wake: true, wakeHold: true })
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(t.state).toMatchObject({ phase: 'COUNTDOWN', wake: true, wakeHold: false })
+    expect(prompts(t.effects)).toEqual([])
+    t = run(t.state, [{ type: 'countdown.done', nowMs: 600 }])
+    expect(prompts(t.effects)).toEqual([{ type: 'submitAsk', mode: 'normal', tokens: 200000, attempt: 1 }])
+    t = run(t.state, [askStart('a2'), ...NOT_NOW])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+  })
+  test('a countdown carrying the retry, cancelled by a turn start: the cancel (a run end after a turn end) sends it', () => {
+    let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' }), refused(1), { type: 'command.pause' }])
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(t.state.phase).toBe('COUNTDOWN')
+    t = run(t.state, [{ type: 'turn.start', isMainAgent: true, text: 'next', turnId: 'u2', nowMs: 700 }])
+    expect(t.state.phase).toBe('WATCH')
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+  })
+  test('forced mode: a retry made due at the re-ask\'s turn end is not sent with the re-ask; the second ask turn\'s end sends it', () => {
+    // A forced run already waiting with one marker-less turn; its ask turn (attempt 1) was aborted and the wake refused.
+    let t = run(inAskTurn({ mode: 'forced', askAttempts: 1, noMarkerTurns: 1 }), [JOB, end(200000, { reason: 'aborted', answer: '' }), refused(1)])
+    // The user's answered turn end is the second marker-less one: the re-ask goes out; the retry waits for the ask turn.
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(prompts(t.effects)).toEqual([{ type: 'submitAsk', mode: 'forced', tokens: 200000, attempt: 2 }])
+    expect(t.state).toMatchObject({ wake: true, wakeHold: false })
+    t = run(t.state, [askStart('a2'), ...SUCCESS])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+  })
+  test('a new delivery during the retry wait merges into the pending retry: one wake, still a retry', () => {
+    let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' }), refused(1), { type: 'command.pause' }])
+    // A new run's ask turn (a plugin prompt the host took, so input is accepted again) takes another delivery.
+    t = run({ ...t.state, phase: 'ASKING', mode: 'normal', tokensAtAsk: 200000, runStartMs: 500 }, [askStart('a2'), notice('n2', false, { turnId: 'a2' })])
+    expect(t.state).toMatchObject({ wake: true, wakeRetry: true, wakeHold: true })
+    t = run(t.state, NOT_NOW)
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+    // Still the retry: a refusal of it gives up.
+    t = run(t.state, [refused(2, 'a Stop stands')])
+    expect(t.effects).toEqual(GIVE_UP('a Stop stands'))
+  })
+  test('an accepted wake (wake.sent) closes it: wakeRetry and wakeOut clear, and a late refusal is ignored', () => {
+    let t = run(abortedWithWake().state, [refused(1), end(200000, { answer: 'reply' })])
+    expect(t.state).toMatchObject({ wakeSeq: 2, wakeOut: true, wakeRetry: true })
+    t = run(t.state, [{ type: 'wake.sent', id: 2 }])
+    expect(t.state).toMatchObject({ wakeOut: false, wakeRetry: false })
+    expect(t.effects).toEqual([])
+    const before = t.state
+    t = run(t.state, [refused(2)])
+    expect(t.state).toEqual(before)
+    // An acceptance of an older wake changes nothing.
+    t = run(abortedWithWake().state, [{ type: 'wake.sent', id: 0 }])
+    expect(t.state).toMatchObject({ wakeOut: true })
   })
   test('a resume is neither a turn end nor a run end: the kept wake waits', () => {
     let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' })])
@@ -405,7 +469,7 @@ describe('a refused wake is retried once, at the next turn end that is not abort
     let t = run(abortedWithWake().state, [refused(1)])
     // The user's next turn writes a handoff: the run goes COMPACTING; a prompt typed in the wait is held.
     t = run(t.state, [end(200000, { answer: READY })])
-    expect(t.state).toMatchObject({ phase: 'COMPACTING', wake: true })
+    expect(t.state).toMatchObject({ phase: 'COMPACTING', wake: true, wakeHold: false })
     expect(prompts(t.effects)).toEqual([])
     t = run(t.state, [submit('typed in the wait'), end(200000, { answer: 'another turn' })])
     expect(prompts(t.effects)).toEqual([])

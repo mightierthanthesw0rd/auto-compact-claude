@@ -258,9 +258,15 @@ function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; as
       await fail($, err)
     }
   }
-  const started = (): Promise<void> => {
+  const started = async (): Promise<void> => {
     debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'started' }))
-    return Promise.resolve()
+    if (what !== 'wake') return
+    try {
+      // Entry 22: the episode is done; the reducer stops counting this wake as out or as a retry.
+      await dispatch($, { type: 'wake.sent', id: wakeId })
+    } catch (err) {
+      await fail($, err)
+    }
   }
   const settled = (out: { drop?: string | undefined }): Promise<void> =>
     typeof out.drop === 'string' ? refused(out.drop) : started()
@@ -476,13 +482,21 @@ export const register: Register = (on, options) => {
       }),
     )
     try {
-      const usage = await $.session.usage()
+      // The token count is optional for the reducer (a missing one skips only the token gates), so a failed usage
+      // read must not lose the turn end: an ask turn end that never reaches the reducer leaves askTurnId set, and
+      // the held prompts and the wake wait for another turn (entry 22). The failure is one debug line.
+      let tokens: number | undefined
+      try {
+        tokens = (await $.session.usage()).context.tokens
+      } catch (err) {
+        debug($, () => formatAdapterLine(loadId, 'turn', { usage: 'failed', err: message(err) }))
+      }
       await dispatch($, {
         type: 'turn.complete',
         nowMs: await $.clock.now(),
         isMainAgent: e.agentId === undefined,
         reason: e.reason,
-        tokens: usage.context.tokens,
+        ...(tokens === undefined ? {} : { tokens }),
         answer: e.answer,
       })
     } catch (err) {

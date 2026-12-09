@@ -23,7 +23,7 @@ export function formatEventLine(id: string, before: State, event: Event, after: 
     ['guard', after.guard === null ? null : after.guard.baseline === null ? 'unset' : after.guard.baseline],
     ['backoff', after.backoff === null ? null : after.backoff.turns],
     ['good', after.lastGoodHandoff !== null], ['rtp', after.returnToPaused], ['asked', after.askTurnId !== null],
-    ['held', after.held.length], ['wake', after.wake], ['wakeretry', after.wakeRetry], ['notices', after.memoryNotices.length], ['focus', after.focus !== undefined],
+    ['held', after.held.length], ['wake', after.wake], ['wakeretry', after.wakeRetry], ['wakehold', after.wakeHold], ['notices', after.memoryNotices.length], ['focus', after.focus !== undefined],
     ['dropnoted', after.dropNoticed], ['tokask', after.tokensAtAsk], ['tok', tok],
   ]
   if (event.type === 'turn.complete') {

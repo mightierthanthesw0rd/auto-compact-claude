@@ -28,6 +28,7 @@ type Opts = {
   compact?: Compact[]
   replay?: Submit // how the stand-in answers a replay (asUser) submit
   wake?: (Submit | 'ok')[] // how the stand-in answers each wake in turn (entry 22); the last repeats; default ok
+  usageFailsAfter?: number // $.session.usage() answers this many calls, then throws
   filled?: boolean[]
   surfaces?: RenderSurface[] | Error // what $.session.surfaces() answers; default none (a plain -p or SDK run)
   compactCommand?: Error | 'nothing' // how the stand-in's /compact goes; default: it compacts
@@ -100,7 +101,11 @@ function host(on: On, o: Opts = {}): Host {
     if (o.surfaces instanceof Error) throw o.surfaces
     return { value: o.surfaces ?? [] }
   })
-  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: TOKENS, window: 1_000_000 }, rateLimits: [] } }))
+  let usages = 0
+  on('session.usage', () => {
+    if (o.usageFailsAfter !== undefined && usages++ >= o.usageFailsAfter) throw new Error('usage down')
+    return { value: { startedAt: 0, context: { tokens: TOKENS, window: 1_000_000 }, rateLimits: [] } }
+  })
   on('fs.stat', async (_$, e) => {
     trace.push(`stat:${e.path}`)
     const a = await nth(o.stat ?? [file(5852, h.clock.now())], stats++)
@@ -911,4 +916,31 @@ test('t30 Stop over the ask turn after a delivery, host refuses (as it does afte
   await $.turn.complete(end('later', 'u2'))
   await h.clock.advance(60_000)
   expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+})
+
+test('t31 the usage read fails at the ask turn\'s end: the turn end still reaches the reducer, with no token count, and the wake goes out (entry 22)', async ($, on) => {
+  // usage answers the threshold turn end (the countdown) and fails from the ask turn's end on.
+  const h = host(on, { usageFailsAfter: 1 })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await $.turn.complete(end('', 'ask1', { reason: 'error' }))
+  await h.clock.settle()
+  expect(one(h, { ev: 'turn.complete', reason: 'error' })).toEqual(expect.objectContaining({ asked: '0', tok: '-', fx: 'submitWake' }))
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(1)
+  expect(lines(h, { ev: 'handler.error' })).toEqual([])
+  one(h, { kind: 'turn', usage: 'failed' })
+})
+
+test('t31 an accepted retry is reported to the reducer: wakeretry goes back to 0 (entry 22)', async ($, on) => {
+  const h = host(on, { wake: [{ drop: 'a Stop stands' }, 'ok'] })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await $.turn.complete(end('', 'ask1', { reason: 'aborted' }))
+  await h.clock.settle()
+  one(h, { ev: 'wake.refused', wakeretry: '1' })
+  await $.turn.start({ text: 'carry on', turnId: 'u1' })
+  await $.turn.complete(end('done', 'u1'))
+  await h.clock.settle()
+  // Wake 1 was refused; only the retry (wake 2) was taken, so one wake.sent line, with the retry closed.
+  expect(one(h, { ev: 'wake.sent' })).toEqual(expect.objectContaining({ wake: '0', wakeretry: '0', wakehold: '0' }))
 })
