@@ -319,7 +319,7 @@ const STOPPED = 'the session was stopped and nobody has sent input since'
 // An aborted ask turn after a delivery: the wake goes out at once, as wake 1.
 const abortedWithWake = () => run(inAskTurn(), [JOB, end(200000, { reason: 'aborted', answer: '' })])
 
-describe('a refused wake is retried once, at the next turn end that is not aborted, or the run\'s end', () => {
+describe('a refused wake is held until a main-agent turn ends not aborted, then retried once', () => {
   test('the wake carries an id, one more than the last; the state remembers it as awaiting an answer', () => {
     const t = abortedWithWake()
     expect(t.effects).toEqual([{ type: 'submitWake', id: 1 }])
@@ -485,5 +485,51 @@ describe('a refused wake is retried once, at the next turn end that is not abort
     t = run(t.state, [refused(1)])
     expect(t.state).toMatchObject({ wake: true, wakeRetry: true })
     expect(t.effects).toEqual([FIRST_REFUSAL_LOG(STOPPED)])
+  })
+})
+
+describe('a second Stop while a retry is pending, and other holds', () => {
+  test('forced: refused, the user\'s turn end brings the re-ask, then Stop on the second ask turn: held again, no wake; the next answered turn end sends it', () => {
+    // A forced run with one marker-less turn already; attempt 1's ask turn is aborted after a delivery; wake 1 refused.
+    let t = run(inAskTurn({ mode: 'forced', askAttempts: 1, noMarkerTurns: 1 }), [JOB, end(200000, { reason: 'aborted', answer: '' }), refused(1)])
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(prompts(t.effects)).toEqual([{ type: 'submitAsk', mode: 'forced', tokens: 200000, attempt: 2 }])
+    expect(t.state).toMatchObject({ wake: true, wakeRetry: true, wakeHold: false })
+    // The user presses Stop on the second ask turn.
+    t = run(t.state, [askStart('a2'), end(200000, { reason: 'aborted', answer: '' })])
+    expect(prompts(t.effects)).toEqual([])
+    expect(t.state).toMatchObject({ askTurnId: null, wake: true, wakeRetry: true, wakeHold: true })
+    t = run(t.state, [end(200000, { answer: 'reply 2' })])
+    expect(t.effects).toEqual([{ type: 'submitWake', id: 2 }])
+  })
+  test('normal: refused, the user\'s turn end starts a countdown, then Stop on the ask turn: held again, no wake; the next answered turn end sends it', () => {
+    let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' }), refused(1), { type: 'command.pause' }])
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(t.state).toMatchObject({ phase: 'COUNTDOWN', wakeHold: false })
+    t = run(t.state, [{ type: 'countdown.done', nowMs: 600 }, askStart('a2'), end(200000, { reason: 'aborted', answer: '' })])
+    expect(wakes(t.effects)).toEqual([])
+    expect(t.state).toMatchObject({ phase: 'ASKING', wake: true, wakeHold: true })
+    t = run(t.state, [end(200000, { answer: 'reply 2' })])
+    expect(t.effects).toEqual([{ type: 'submitWake', id: 2 }])
+  })
+  test('a Stop with no retry pending changes nothing: no hold is set', () => {
+    const t = run(abortedWithWake().state, [end(200000, { reason: 'aborted', answer: '' })])
+    expect(t.state).toMatchObject({ wake: false, wakeHold: false })
+  })
+  test('a first-time wake blocked by a countdown goes out later, at the run\'s ask turn end', () => {
+    // Paused during the ask turn, resumed; the ask turn then ends above the soft threshold (CFG: 150000): a countdown.
+    let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, { type: 'command.pause' }])
+    expect(t.state).toMatchObject({ phase: 'WATCH', askTurnId: 'a1', wake: true })
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(t.state).toMatchObject({ phase: 'COUNTDOWN', wake: true, wakeRetry: false })
+    expect(prompts(t.effects)).toEqual([])
+    t = run(t.state, [{ type: 'countdown.done', nowMs: 600 }, askStart('a2'), ...NOT_NOW])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 1 }])
+  })
+  test('a reset during a hold clears it: no wake comes back', () => {
+    let t = run(abortedWithWake().state, [refused(1), { type: 'reset' }])
+    expect(t.state).toEqual({ ...initialState(), wakeSeq: 1 })
+    t = run(t.state, [end(undefined, { answer: 'reply' }), { type: 'command.pause' }, { type: 'command.pause' }, end(undefined, { answer: 'again' })])
+    expect(prompts(t.effects)).toEqual([])
   })
 })

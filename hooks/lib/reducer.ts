@@ -182,7 +182,8 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 // the ask turn's ending: an answer, `error`, `refusal`, or `aborted` (a Stop or another cancellation) alike.
 // A wake the host refused (onWakeRefused) is held (`wakeHold`) until a main-agent turn ends not `aborted`: after a
 // person's Stop the host refuses input until they send some, and such a turn end shows it took input again. That
-// turn end clears the hold; the wake then goes out at the first release that allows it: this turn end, or, if
+// turn end clears the hold, and an aborted one (another Stop) puts it back while the retry is pending, so nothing
+// goes out right after any Stop; the wake then goes out at the first release that allows it: this turn end, or, if
 // this turn end leaves the run COUNTDOWN or COMPACTING (or sends the forced re-ask), that run's ask turn end or
 // its end. A run end with no such turn end since (a pause, a resume, a handler error) keeps it held.
 // `failures` (R12) is reset to 0 only on evidence that the cycle works: a parsed HANDOFF-READY or
@@ -197,7 +198,11 @@ function onTurnComplete(
   cfg: Config,
 ): Result {
   if (!e.isMainAgent) return onTurnEnd(state, e, cfg)
-  const base = e.reason !== 'aborted' && state.wakeHold ? { ...state, wakeHold: false } : state
+  // Entry 22: a turn end that is not aborted lifts the hold on a refused wake; an aborted one (another Stop) puts
+  // it back while that retry is still pending, so nothing goes out right after any Stop.
+  const stopped = e.reason === 'aborted'
+  const hold = stopped ? state.wakeHold || (state.wake && state.wakeRetry) : false
+  const base = hold === state.wakeHold ? state : { ...state, wakeHold: hold }
   if (base.askTurnId === null) {
     const r = onTurnEnd(base, e, cfg)
     // Entry 22: the retry of a refused wake, now that the hold is off. Only when it can go now: called while

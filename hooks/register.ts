@@ -482,21 +482,13 @@ export const register: Register = (on, options) => {
       }),
     )
     try {
-      // The token count is optional for the reducer (a missing one skips only the token gates), so a failed usage
-      // read must not lose the turn end: an ask turn end that never reaches the reducer leaves askTurnId set, and
-      // the held prompts and the wake wait for another turn (entry 22). The failure is one debug line.
-      let tokens: number | undefined
-      try {
-        tokens = (await $.session.usage()).context.tokens
-      } catch (err) {
-        debug($, () => formatAdapterLine(loadId, 'turn', { usage: 'failed', err: message(err) }))
-      }
+      const usage = await $.session.usage()
       await dispatch($, {
         type: 'turn.complete',
         nowMs: await $.clock.now(),
         isMainAgent: e.agentId === undefined,
         reason: e.reason,
-        ...(tokens === undefined ? {} : { tokens }),
+        tokens: usage.context.tokens,
         answer: e.answer,
       })
     } catch (err) {
