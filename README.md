@@ -4,6 +4,8 @@
 
 A Claude Code plugin. It watches the size of the context. When the context passes a threshold, it asks Claude to write a handoff file, compacts the session, and points the new session at the handoff. After compaction Claude carries on only with work you already gave it the go-ahead for; anything else waits for you.
 
+If a message arrives while Claude writes the handoff (a background task's notice, a subagent's report), that turn does no other work, so the message goes unhandled there. The plugin then sends a wake message so Claude handles it (one wake covers every message that arrived before it went out): when the handoff run ends, or as soon as the handoff turn is over if the run would otherwise wait with nothing to start a turn. The wake is tried at once even after you stop the handoff turn with Escape. Claude Code refuses input right after a Stop, so the wake is then sent again once your next turn ends (if that turn starts a new handoff run, when that run's handoff turn or the run itself ends). If it is refused a second time, a toast says so. The wake comes from the plugin, not from you, and is not a go-ahead.
+
 ## Install
 
 A longer guide, with a settings walkthrough and troubleshooting, is in `INSTALL.html` (open it in a browser).
@@ -81,6 +83,7 @@ Do this in any clone used to work on this plugin. Its sessions print marker line
 - Held messages are thrown away on `/clear`, on a resume, and on a plugin reload.
 - A held message and a message typed during the compaction can reach the model in either order.
 - If a held message cannot be sent after the compaction, a toast shows its first 60 characters and the full text goes back in the prompt box, but only if the box is empty.
+- If Claude Code refuses the wake (it does right after you press Escape), the plugin tries again, without a toast, when your next turn ends. If that is refused too, a toast says so, and a message that arrived during the handoff may then wait for you. A `/clear`, a resume or a plugin reload drops a wake the plugin has not sent yet, including one kept for a retry; one already handed to Claude Code is not taken back.
 - The plugin does nothing where no screen is attached (`claude -p` and SDK scripts). It does run in Claude Code Desktop, which drives Claude Code through the SDK but attaches a screen; there it compacts by running `/compact` itself, because the host refuses the plugin's direct compaction call in SDK sessions.
 
 ## Testing a change

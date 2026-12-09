@@ -24,7 +24,7 @@ test('turn.complete example from item 11', () => {
   const after = st({ phase: 'COMPACTING', mode: 'normal', compact: 'verifying', tokensAtAsk: 41250, held: ['m'] })
   const out = formatEventLine('7f3a', before, turn(reply, { tokens: 43800 }), after, [{ type: 'verifyHandoff', path: PATH }])
   expect(out).toBe('dbg id=7f3a ev=turn.complete ph=ASKING>COMPACTING mode=normal step=verifying ' +
-    'ask=0 nomark=0 fail=0 rej=0 cfail=0 guard=- backoff=- good=0 rtp=0 asked=0 held=1 ' +
+    'ask=0 nomark=0 fail=0 rej=0 cfail=0 guard=- backoff=- good=0 rtp=0 asked=0 held=1 wake=0 wakeretry=0 wakehold=0 ' +
     'notices=0 focus=0 dropnoted=0 tokask=41250 tok=43800 ' +
     'reason=answer main=1 len=118 markers=ready pathok=1 near=0 fx=verifyHandoff')
 })
@@ -57,11 +57,12 @@ test('handler.error and ignored events', () => {
 
 test('state fields', () => {
   const after = st({ mode: 'forced', guard: { baseline: null }, backoff: { sinceMs: 0, turns: 2 }, lastGoodHandoff: PATH,
-    returnToPaused: true, focus: 'f', dropNoticed: true, memoryNotices: [{ file: 'a', rule: 'b' }], askAttempts: 1 })
+    returnToPaused: true, focus: 'f', dropNoticed: true, memoryNotices: [{ file: 'a', rule: 'b' }], askAttempts: 1, wake: true })
   const out = formatEventLine('1', st(), { type: 'command.now', nowMs: 1, tokens: 5 }, after,
     [{ type: 'cancelTimers' }, { type: 'toast', text: 'secret' }])
   expect(out).toContain('mode=forced step=idle ask=1')
   expect(out).toContain('guard=unset backoff=2 good=1 rtp=1')
+  expect(out).toContain(' held=0 wake=1 wakeretry=0 wakehold=0 notices=1')   // the wake after a run (docs/deviations.md entry 22)
   expect(out).toContain('notices=1 focus=1 dropnoted=1 tokask=- tok=5 fx=cancelTimers,toast')
   expect(out).not.toContain('secret')
 })
@@ -102,7 +103,7 @@ test('one row per remaining event type', () => {
     [{ type: 'compact.result', nowMs: 1, result: { tokensBefore: 5, tokensAfter: 2 } }, { phase: 'COMPACTING' }, { phase: 'WATCH' }, [{ type: 'rememberHandoff', path: PATH }, { type: 'banner', text: null }], 'COMPACTING>WATCH'],
     [{ type: 'command.pause' }, { phase: 'WATCH' }, { phase: 'PAUSED' }, [{ type: 'cancelTimers' }], 'WATCH>PAUSED'],
     [{ type: 'turn.start', isMainAgent: true, text: 'SECRET', turnId: 't', nowMs: 0 }, { phase: 'COUNTDOWN' }, { phase: 'WATCH' }, [{ type: 'cancelTimers' }], 'COUNTDOWN>WATCH'],
-    [{ type: 'prompt.submit', text: 'SECRET', fromComposer: true, isCommand: false, hasAttachments: false, isMeta: false }, { phase: 'ASKING' }, { phase: 'ASKING', held: ['SECRET'] }, [{ type: 'holdPrompt' }], 'ASKING>ASKING'],
+    [{ type: 'prompt.submit', text: 'SECRET', fromComposer: true, isCommand: false, hasAttachments: false, isMeta: false, fromSelf: false }, { phase: 'ASKING' }, { phase: 'ASKING', held: ['SECRET'] }, [{ type: 'holdPrompt' }], 'ASKING>ASKING'],
     [{ type: 'ask.dropped', reason: 'r', nowMs: 1 }, { phase: 'ASKING' }, { phase: 'WATCH' }, [], 'ASKING>WATCH'],
     [{ type: 'reset' }, { phase: 'PAUSED' }, { phase: 'WATCH' }, [], 'PAUSED>WATCH'],
   ]

@@ -22,7 +22,7 @@ const reAsk = (focus: string | undefined, tokens: number) => ({ type: 'submitAsk
 const askStart = (turnId = 'a1', text = ASK_TEXT, isMainAgent = true): Event => ({ type: 'turn.start', isMainAgent, text, turnId, nowMs: 0 })
 // A message typed with no turn running carries no turnId (ref 1.10; task brief step 2 gives this exact shape).
 const submit = (text: string, over: Partial<Extract<Event, { type: 'prompt.submit' }>> = {}): Event =>
-  ({ type: 'prompt.submit', text, turnId: undefined, fromComposer: true, isCommand: false, hasAttachments: false, isMeta: false, ...over })
+  ({ type: 'prompt.submit', text, turnId: undefined, fromComposer: true, isCommand: false, hasAttachments: false, isMeta: false, fromSelf: false, ...over })
 const overAsk = (text: string, turnId = 'a1') => submit(text, { turnId })
 // mtimeMs 1000 is after the fixtures' runStartMs 500: written during this run (docs/deviations.md entry 18)
 const check = (ok: boolean, nowMs = 1000, path = P): Event => ({ type: 'handoff.check', path, ok, nowMs, mtimeMs: 1000 })
@@ -99,7 +99,13 @@ for (const [name, over] of [
   ['with no turnId', { turnId: undefined }],
 ] as const) {
   test(`prompt over the ask turn ${name}: passes (ref 1.10 "all of", 1.18 "prompt.submit otherwise | passes")`, () => {
-    expectPass(asking({ askTurnId: 'a1' }), submit('hi', { turnId: 'a1', ...over }))
+    const s = asking({ askTurnId: 'a1' })
+    const e = submit('hi', { turnId: 'a1', ...over })
+    // Not held. A delivery not from the composer is consumed by the ask turn, so it only sets the wake (docs/deviations.md entry 22).
+    if (name === 'not from the composer') {
+      const r = reduce(s, e, CFG)
+      expect(r.state).toEqual({ ...s, wake: true }); expect(r.effects).toEqual([])
+    } else expectPass(s, e)
   })
 }
 test('prompts outside the ask turn pass: WATCH, COUNTDOWN, ASKING before the ask turn, BACKOFF, PAUSED (ref 1.10, 1.18)', () => {

@@ -1,12 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, FsStat, Register, SessionCompactResult, Timer } from 'claude-code'
 
-import { buildAsk, buildCompactInstructions } from './lib/ask'
+import { buildAsk, buildCompactInstructions, buildWake } from './lib/ask'
 import { PLUGIN_VERSION } from './lib/constants'
 import { formatAdapterLine, formatEventLine, formatLoadLine } from './lib/debug-line'
 import type { Config, Effect, Event, State } from './lib/reducer'
 import { first60, initialState, normalizeConfig, reduce } from './lib/reducer'
-import { runEach } from './lib/run-each'
+import { keptAfterError, runEach } from './lib/run-each'
 
 // The adapter: engine events in, reducer events out; reducer effects run through `$`.
 // Every decision on the mod's state is the reducer's; this file only translates.
@@ -17,6 +17,8 @@ type Api = EngineInterface
 type CompactOutcome = Extract<Event, { type: 'compact.result' }>['result']
 
 const COMMANDS = { now: 'auto-compact:now', pause: 'auto-compact:pause' } as const
+// This plugin's name as the host stamps it on the plugin's own prompts (`origin.name`; docs/host-facts.md row 5).
+const PLUGIN_NAME = 'auto-compact'
 const HOLD_REASON = 'held by auto-compact until the compaction finishes'
 const MEMORY_PREFIX = '[auto-compact ▸ memory]'
 
@@ -77,14 +79,15 @@ function debug($: Api, line: () => string): void {
 // Reduce, store the result, run its effects; returns the effects (the command hooks read `reply`).
 // `seen` gets the effects before any runs, so a caller learns them even if one then throws.
 // Review M4: once an effect throws, the rest are skipped except a replay (submitUser), whose text the
-// stored state no longer holds; then the first error goes to the caller's error path.
+// stored state no longer holds, and the wake (submitWake, entry 22), whose flag the stored state has cleared;
+// then the first error goes to the caller's error path.
 async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void): Promise<Effect[]> {
   const before = current
   const r = reduce(current, event, cfg)
   current = r.state
   debug($, () => formatEventLine(loadId, before, event, r.state, r.effects))
   seen?.(r.effects)
-  await runEach(r.effects, effect => runEffect($, effect), effect => effect.type === 'submitUser')
+  await runEach(r.effects, effect => runEffect($, effect), keptAfterError)
   return r.effects
 }
 
@@ -190,13 +193,29 @@ function submitAsk($: Api, effect: Extract<Effect, { type: 'submitAsk' }>): void
   // Not awaited: the ask's turn starts only once the session is idle. Deferred to a 0 ms timer of
   // its own because the host refuses `prompt.submit` made inside a `command.run` hook. Not kept in
   // `timers`: once the reducer has asked, the ask goes out, as an undeferred submit would.
-  $.clock.after(0, () => send($, { text }))
+  $.clock.after(0, () => send($, 'ask', { text }))
 }
 
 // The held prompts' replay (decision 35): Alden's own words (asUser), sent the same way as the ask
 // (not awaited, deferred: a release can come from `command.run`, e.g. /auto-compact:pause).
 function submitUser($: Api, text: string): void {
-  $.clock.after(0, () => send($, { text, asUser: true }))
+  $.clock.after(0, () => send($, 'replay', { text, asUser: true }))
+}
+
+// The wake after a run (docs/deviations.md entry 22): framed as this plugin's message, never asUser, so it carries
+// none of the user's authority. Sent the same way as the ask and the replay, after them when they go out together.
+// `id` names this wake to the reducer if the host refuses it (`wake.refused`).
+function submitWake($: Api, id: number): void {
+  $.clock.after(0, () => send($, 'wake', { text: buildWake() }, id))
+}
+
+// A wake that failed (the submit rejected): the session may sit idle with a message unhandled, so the person is told.
+function wakeNotSent($: Api, why: string): void {
+  try {
+    $.ui.toast(`Auto-compact: wake not sent: ${why}. A message that arrived during the handoff may still need handling.`)
+  } catch {
+    // The log line or the error path still reports it.
+  }
 }
 
 // A failed replay must not lose Alden's text (ruling R21): it is toasted, and put back in the prompt
@@ -204,8 +223,10 @@ function submitUser($: Api, text: string): void {
 // A refused submit resolves `{ drop: reason }` instead of rejecting (PromptSubmitResult, decision 53):
 // the ask's drop is the reducer's to settle (`ask.dropped`); a replay's drop is only reported, as a
 // rejection's toast is, but it is not a handler error (no state changes).
-function send($: Api, input: { text: string; asUser?: true }): void {
-  const what = input.asUser === true ? 'replay' : 'ask'
+// The wake (entry 22): a refusal is the reducer's (`wake.refused` with the wake's id), which keeps it for one retry
+// and gives up, with the toast and log line, on a second refusal. A rejection is a toast and then the error path,
+// with no retry. Neither changes the prompt box (nobody typed the wake).
+function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; asUser?: true }, wakeId = 0): void {
   const notDelivered = async (): Promise<void> => {
     try {
       $.ui.toast(`Held message not delivered: ${first60(input.text)}`)
@@ -216,15 +237,20 @@ function send($: Api, input: { text: string; asUser?: true }): void {
   }
   const failed = async (err: unknown): Promise<void> => {
     debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'failed', why: message(err) }))
-    if (input.asUser === true) await notDelivered()
+    if (what === 'replay') await notDelivered()
+    if (what === 'wake') wakeNotSent($, message(err))
     return fail($, err)
   }
   const refused = async (reason: string): Promise<void> => {
     debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'refused', why: reason }))
     try {
-      if (input.asUser === true) {
+      if (what === 'replay') {
         await notDelivered()
         $.ui.log(`auto-compact: held message not sent: ${reason}`)
+        return
+      }
+      if (what === 'wake') {
+        await dispatch($, { type: 'wake.refused', id: wakeId, reason })
         return
       }
       await dispatch($, { type: 'ask.dropped', reason, nowMs: await $.clock.now() })
@@ -232,9 +258,15 @@ function send($: Api, input: { text: string; asUser?: true }): void {
       await fail($, err)
     }
   }
-  const started = (): Promise<void> => {
+  const started = async (): Promise<void> => {
     debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'started' }))
-    return Promise.resolve()
+    if (what !== 'wake') return
+    try {
+      // Entry 22: the episode is done; the reducer stops counting this wake as out or as a retry.
+      await dispatch($, { type: 'wake.sent', id: wakeId })
+    } catch (err) {
+      await fail($, err)
+    }
   }
   const settled = (out: { drop?: string | undefined }): Promise<void> =>
     typeof out.drop === 'string' ? refused(out.drop) : started()
@@ -296,7 +328,7 @@ async function clearHeld($: Api, text: string): Promise<void> {
 // Decision 35, extended hold (docs/deviations.md): the reducer decides whether a prompt is held (over the ask turn, or in the wait before the compact call); true when it was (the hook then drops it).
 async function screenPrompt(
   $: Api,
-  e: { text: string; turnId?: string; origin: { kind: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
+  e: { text: string; turnId?: string; origin: { kind: string; name?: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
 ): Promise<boolean> {
   let held = false
   try {
@@ -310,6 +342,8 @@ async function screenPrompt(
         isCommand: e.command !== undefined,
         hasAttachments: (e.attachments?.length ?? 0) > 0,
         isMeta: e.isMeta === true,
+        // The wake after a run (entry 22): this plugin's own prompts (ask, replay, wake) are never a delivery.
+        fromSelf: e.origin.kind === 'plugin' && e.origin.name === PLUGIN_NAME,
       },
       effects => {
         held = effects.some(x => x.type === 'holdPrompt')
@@ -379,6 +413,9 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
     }
     case 'submitUser':
       submitUser($, effect.text)
+      return
+    case 'submitWake':
+      submitWake($, effect.id)
       return
     case 'holdPrompt':
     case 'reply':

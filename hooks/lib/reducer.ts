@@ -25,6 +25,11 @@ export type State = {
   turnStartMs: number | null    // the clock at the latest main-agent turn start (a handoff run by hand is checked against it)
   fallbackCheck: boolean        // the file check out now is the forced fallback's: a failure ends the run (entry 18)
   runHandoffPath: string | null // the last valid handoff path a HANDOFF-READY named in this run, checked or not (entry 18)
+  wake: boolean                 // a message not held was delivered into the ask turn and so went unhandled; one wake follows (entry 22)
+  wakeRetry: boolean            // the host refused this episode's wake once: the next send is the retry, and a second refusal gives up (entry 22)
+  wakeHold: boolean             // that refusal stands until a main-agent turn ends not aborted (the host takes input again); held till then (entry 22)
+  wakeSeq: number               // the id of the last wake sent; never reset, so a late refusal names a wake that is still current or not (entry 22)
+  wakeOut: boolean              // wake `wakeSeq` awaits the host's answer: cleared by its answer or a reset, so a late refusal is ignored (entry 22)
 }
 export type Event =
   | { type: 'turn.complete'; nowMs: number; isMainAgent: boolean; reason: 'answer' | 'aborted' | 'refusal' | 'error'; tokens?: number; answer: string }
@@ -36,8 +41,10 @@ export type Event =
   | { type: 'command.now'; nowMs: number; focus?: string; tokens?: number }
   | { type: 'command.pause' }
   | { type: 'turn.start'; isMainAgent: boolean; text: string; turnId: string; nowMs: number }   // cancels a countdown (decision 41); clears the memory band unless it is a plugi
-  | { type: 'prompt.submit'; text: string; turnId?: string; fromComposer: boolean; isCommand: boolean; hasAttachments: boolean; isMeta: boolean }   // a prompt ab
+  | { type: 'prompt.submit'; text: string; turnId?: string; fromComposer: boolean; isCommand: boolean; hasAttachments: boolean; isMeta: boolean; fromSelf: boolean }   // a prompt ab
   | { type: 'ask.dropped'; reason: string; nowMs: number }   // the engine refused the ask: `$.prompt.submit` resolved `{ drop }` (decision 53)
+  | { type: 'wake.refused'; id: number; reason: string }   // the engine refused wake `id`: `$.prompt.submit` resolved `{ drop }` (entry 22)
+  | { type: 'wake.sent'; id: number }                       // the engine took wake `id` (entry 22)
   | { type: 'handler.error'; message: string }
   | { type: 'reset' }
 export type Effect =
@@ -55,6 +62,7 @@ export type Effect =
   | { type: 'reply'; text: string }
   | { type: 'holdPrompt' }                                     // drop the prompt being submitted: it is held (decision 35)
   | { type: 'submitUser'; text: string }                       // replay held prompts as Alden's own message (decision 35)
+  | { type: 'submitWake'; id: number }                         // the wake after a run, as the plugin's own message (entry 22)
 
 const DEFAULTS: Config = {
   softThreshold: 200_000,
@@ -87,6 +95,11 @@ export function initialState(): State {
     turnStartMs: null,
     fallbackCheck: false,
     runHandoffPath: null,
+    wake: false,
+    wakeRetry: false,
+    wakeHold: false,
+    wakeSeq: 0,
+    wakeOut: false,
   }
 }
 
@@ -134,6 +147,10 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
       return onPromptSubmit(state, event)
     case 'ask.dropped':
       return onAskDropped(state, event)
+    case 'wake.refused':
+      return onWakeRefused(state, event)
+    case 'wake.sent':
+      return onWakeSent(state, event)
     case 'handler.error':
       return onHandlerError(state, event)
     case 'reset':
@@ -161,7 +178,14 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 //      token gate.
 // Decision 35: a main-agent turn end while askTurnId is set is the ask turn's end (any reason). It
 // clears askTurnId, and releases the held prompts unless the run is now COMPACTING (they are then
-// released when that run ends, through settle).
+// released when that run ends, through settle). The wake, if due, goes out with them (entry 22), whatever
+// the ask turn's ending: an answer, `error`, `refusal`, or `aborted` (a Stop or another cancellation) alike.
+// A wake the host refused (onWakeRefused) is held (`wakeHold`) until a main-agent turn ends not `aborted`: after a
+// person's Stop the host refuses input until they send some, and such a turn end shows it took input again. That
+// turn end clears the hold, and an aborted one (another Stop) puts it back while the retry is pending, so nothing
+// goes out right after any Stop; the wake then goes out at the first release that allows it: this turn end, or, if
+// this turn end leaves the run COUNTDOWN or COMPACTING (or sends the forced re-ask), that run's ask turn end or
+// its end. A run end with no such turn end since (a pause, a resume, a handler error) keeps it held.
 // `failures` (R12) is reset to 0 only on evidence that the cycle works: a parsed HANDOFF-READY or
 // NOT-NOW marker on a handled turn end, in any phase except PAUSED. A plain turn end, or one with
 // MEMORY-WRITTEN lines alone, keeps the count, so three failed asks in a row pause (spec 8).
@@ -173,8 +197,20 @@ function onTurnComplete(
   e: Extract<Event, { type: 'turn.complete' }>,
   cfg: Config,
 ): Result {
-  if (!e.isMainAgent || state.askTurnId === null) return onTurnEnd(state, e, cfg)
-  const r = onTurnEnd({ ...state, askTurnId: null }, e, cfg)
+  if (!e.isMainAgent) return onTurnEnd(state, e, cfg)
+  // Entry 22: a turn end that is not aborted lifts the hold on a refused wake; an aborted one (another Stop) puts
+  // it back while that retry is still pending, so nothing goes out right after any Stop.
+  const stopped = e.reason === 'aborted'
+  const hold = stopped ? state.wakeHold || (state.wake && state.wakeRetry) : false
+  const base = hold === state.wakeHold ? state : { ...state, wakeHold: hold }
+  if (base.askTurnId === null) {
+    const r = onTurnEnd(base, e, cfg)
+    // Entry 22: the retry of a refused wake, now that the hold is off. Only when it can go now: called while
+    // COMPACTING, release would replay held prompts before the compaction.
+    const retry = r.state.wake && r.state.wakeRetry && !r.state.wakeHold && r.state.phase !== 'COMPACTING'
+    return retry ? release(r) : r
+  }
+  const r = onTurnEnd({ ...base, askTurnId: null }, e, cfg)
   return r.state.phase === 'COMPACTING' ? r : release(r)
 }
 
@@ -338,7 +374,8 @@ type SettleOpts = {
 // - BACKOFF starts a backoff at nowMs; WATCH and PAUSED clear it.
 // - Lead effects: cancelTimers when leaving COUNTDOWN, banner null when leaving ASKING, COUNTDOWN or
 //   COMPACTING (both always with clearUi), then the case's own effects.
-// - Last, the held prompts are released (decision 35); reset discards them before it settles.
+// - Last, the held prompts are released (decision 35), then the wake if one is due (entry 22); reset discards
+//   both before it settles.
 function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Result {
   const phase: Phase = state.returnToPaused ? 'PAUSED' : target
   const lead: Effect[] = []
@@ -367,12 +404,28 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
 
 // Decision 35: the held prompts, if any, go out as one message (blank line between, in order) after
 // the result's own effects, and the list is cleared.
+// Entry 22: then the wake, if a message was delivered into the ask turn, once nothing else will start a turn for it:
+// the ask turn is over (a later delivery into it would need a second wake), the run is neither compacting (a turn
+// would block the compact call; the run's end releases it) nor counting down (the wake's turn start would cancel
+// the countdown, decision 41; the run's ask turn end or its end releases it), the result sends no ask (the forced
+// re-ask starts a turn itself; a delivery into that second ask turn joins a wake still pending, so one wake covers
+// both, but gets a wake of its own if the first already went out at the first ask turn's end), and
+// no refusal holds it (`wakeHold`, onTurnComplete). After the replay, so the user's own words come first and the
+// wake's turn sees them. Each wake gets the next id. One wake covers every message that arrived before it went out.
 function release(r: Result): Result {
-  if (r.state.held.length === 0) return r
-  return {
-    state: { ...r.state, held: [] },
-    effects: [...r.effects, { type: 'submitUser', text: r.state.held.join('\n\n') }],
+  let { state, effects } = r
+  if (state.held.length > 0) {
+    effects = [...effects, { type: 'submitUser', text: state.held.join('\n\n') }]
+    state = { ...state, held: [] }
   }
+  const due = state.wake && !state.wakeHold && state.askTurnId === null && state.phase !== 'COMPACTING' &&
+    state.phase !== 'COUNTDOWN' && !effects.some(x => x.type === 'submitAsk')
+  if (due) {
+    const id = state.wakeSeq + 1
+    effects = [...effects, { type: 'submitWake', id }]
+    state = { ...state, wake: false, wakeSeq: id, wakeOut: true }
+  }
+  return state === r.state ? r : { state, effects }
 }
 
 // The first 60 characters (code points) of a held prompt, for its toasts (the adapter's too).
@@ -536,13 +589,20 @@ function onTurnStart(state: State, e: Extract<Event, { type: 'turn.start' }>): R
 // wait between the handoff reply and the compact call (steps verifying and scheduled), is held (dropped
 // here, replayed when the run ends). A command, attachments, a meta prompt, or any other origin passes;
 // so does every prompt at any other time (an idle one has no turnId).
+// Entry 22: a prompt that passes into the ask turn and was not typed at the prompt (a background task's notice, a
+// subagent's report, another plugin's message) is consumed there unhandled, so it sets `wake`. Not counted: anything
+// from the composer (a person is there), a command (it runs in a turn of its own), and this plugin's own prompts.
 function onPromptSubmit(state: State, e: Extract<Event, { type: 'prompt.submit' }>): Result {
   // extended hold (docs/deviations.md)
   const plain = e.fromComposer && !e.isCommand && !e.hasAttachments && !e.isMeta
   const overAsk = e.turnId !== undefined && e.turnId === state.askTurnId
   const inWait = state.phase === 'COMPACTING' && (state.compact === 'verifying' || state.compact === 'scheduled')
   const hold = plain && (overAsk || inWait)
-  if (!hold) return { state, effects: [] }
+  if (!hold) {
+    const consumed = overAsk && !e.fromComposer && !e.isCommand && !e.fromSelf
+    // A new delivery after the last wake went out starts a fresh wake (not a retry).
+    return { state: consumed && !state.wake ? { ...state, wake: true, wakeRetry: false, wakeHold: false } : state, effects: [] }
+  }
   return {
     state: { ...state, held: [...state.held, e.text] },
     effects: [{ type: 'holdPrompt' }, { type: 'toast', text: `Held until after compaction: ${first60(e.text)}` }],
@@ -674,16 +734,49 @@ function onHandlerError(state: State, e: Extract<Event, { type: 'handler.error' 
 }
 
 // Back to a fresh state. PAUSED stays PAUSED untouched; a run started from PAUSED returns to PAUSED.
-// Held prompts belong to the session that ended: they are discarded, one toast each (decision 35).
+// Held prompts belong to the session that ended: they are discarded, one toast each (decision 35). So is a
+// pending wake, silently (entry 22): what it followed up belonged to that session too. `wakeSeq` is kept and
+// `wakeOut` cleared, so a refusal of a wake sent before the reset is ignored and a later wake gets a new id.
 function onReset(state: State): Result {
   const discard: Effect[] = state.held.map(text => ({
     type: 'toast',
     text: `Held message discarded (session changed): ${first60(text)}`,
   }))
-  const cleared: State = { ...state, askTurnId: null, held: [], dropNoticed: false }
+  const cleared: State = { ...state, askTurnId: null, held: [], dropNoticed: false, wake: false, wakeRetry: false, wakeHold: false, wakeOut: false }
   if (state.phase === 'PAUSED' && !state.returnToPaused) return { state: cleared, effects: discard }
   const settled = settle(cleared, 'WATCH', { clearUi: true })
   const effects: Effect[] = [...settled.effects]
   if (state.memoryNotices.length > 0) effects.push({ type: 'memoryBand', notices: [] })
-  return { state: { ...initialState(), phase: settled.state.phase }, effects: [...effects, ...discard] }
+  return { state: { ...initialState(), phase: settled.state.phase, wakeSeq: state.wakeSeq }, effects: [...effects, ...discard] }
+}
+
+// Entry 22: the host refused wake `e.id` (after a person's Stop it refuses input until they send some). Only the
+// latest wake, sent in this session, counts (`wakeSeq`, `wakeOut`); anything else is stale and changes nothing.
+// - The first refusal keeps the wake (`wake` true again, `wakeRetry` and `wakeHold` set) for one retry once a
+//   main-agent turn ends not aborted (onTurnComplete). A log line only: a "not sent" toast would be wrong for a
+//   wake that is about to go again.
+// - The retry refused too: give up, with the toast and log line of a refused wake (decision 2).
+// - A wake already due again (a new delivery since): it becomes the retry, so it also waits for that moment.
+function onWakeRefused(state: State, e: Extract<Event, { type: 'wake.refused' }>): Result {
+  if (e.id !== state.wakeSeq || !state.wakeOut) return { state, effects: [] }
+  if (state.wakeRetry && !state.wake) {
+    return {
+      state: { ...state, wakeRetry: false, wakeHold: false, wakeOut: false },
+      effects: [
+        { type: 'toast', text: `Auto-compact: wake not sent: ${e.reason}. A message that arrived during the handoff may still need handling.` },
+        { type: 'log', text: `auto-compact: wake not sent: ${e.reason}` },
+      ],
+    }
+  }
+  return {
+    state: { ...state, wake: true, wakeRetry: true, wakeHold: true, wakeOut: false },
+    effects: [{ type: 'log', text: `auto-compact: wake not sent: ${e.reason}; retrying at the end of the next turn` }],
+  }
+}
+
+// Entry 22: the host took wake `e.id`. That episode is done: the next wake is a fresh one (retried if refused), and
+// the debug line stops showing it as out or as a retry. Only the latest wake still awaiting an answer counts.
+function onWakeSent(state: State, e: Extract<Event, { type: 'wake.sent' }>): Result {
+  if (e.id !== state.wakeSeq || !state.wakeOut) return { state, effects: [] }
+  return { state: { ...state, wakeOut: false, wakeRetry: false }, effects: [] }
 }
