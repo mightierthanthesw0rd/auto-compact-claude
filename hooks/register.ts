@@ -204,11 +204,12 @@ function submitUser($: Api, text: string): void {
 
 // The wake after a run (docs/deviations.md entry 22): framed as this plugin's message, never asUser, so it carries
 // none of the user's authority. Sent the same way as the ask and the replay, after them when they go out together.
-function submitWake($: Api): void {
-  $.clock.after(0, () => send($, 'wake', { text: buildWake() }))
+// `id` names this wake to the reducer if the host refuses it (`wake.refused`).
+function submitWake($: Api, id: number): void {
+  $.clock.after(0, () => send($, 'wake', { text: buildWake() }, id))
 }
 
-// A wake that did not go out: the session may sit idle with a message unhandled, so the person is told.
+// A wake that failed (the submit rejected): the session may sit idle with a message unhandled, so the person is told.
 function wakeNotSent($: Api, why: string): void {
   try {
     $.ui.toast(`Auto-compact: wake not sent: ${why}. A message that arrived during the handoff may still need handling.`)
@@ -222,10 +223,10 @@ function wakeNotSent($: Api, why: string): void {
 // A refused submit resolves `{ drop: reason }` instead of rejecting (PromptSubmitResult, decision 53):
 // the ask's drop is the reducer's to settle (`ask.dropped`); a replay's drop is only reported, as a
 // rejection's toast is, but it is not a handler error (no state changes).
-// The wake (entry 22) is reported like a replay, with its own toast and no prompt box change (nobody typed it): a
-// refusal is a toast and a log line, a rejection a toast and then the error path. The reducer cleared its flag
-// when it asked, so neither is sent again.
-function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; asUser?: true }): void {
+// The wake (entry 22): a refusal is the reducer's (`wake.refused` with the wake's id), which keeps it for one retry
+// and gives up, with the toast and log line, on a second refusal. A rejection is a toast and then the error path,
+// with no retry. Neither changes the prompt box (nobody typed the wake).
+function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; asUser?: true }, wakeId = 0): void {
   const notDelivered = async (): Promise<void> => {
     try {
       $.ui.toast(`Held message not delivered: ${first60(input.text)}`)
@@ -249,8 +250,7 @@ function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; as
         return
       }
       if (what === 'wake') {
-        wakeNotSent($, reason)
-        $.ui.log(`auto-compact: wake not sent: ${reason}`)
+        await dispatch($, { type: 'wake.refused', id: wakeId, reason })
         return
       }
       await dispatch($, { type: 'ask.dropped', reason, nowMs: await $.clock.now() })
@@ -409,7 +409,7 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
       submitUser($, effect.text)
       return
     case 'submitWake':
-      submitWake($)
+      submitWake($, effect.id)
       return
     case 'holdPrompt':
     case 'reply':

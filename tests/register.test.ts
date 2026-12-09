@@ -27,7 +27,7 @@ type Opts = {
   stat?: Stat[] // answered in order; the last repeats. Default: a file written at the moment of the stat
   compact?: Compact[]
   replay?: Submit // how the stand-in answers a replay (asUser) submit
-  wake?: Submit // how the stand-in answers the wake after a run (docs/deviations.md entry 22)
+  wake?: (Submit | 'ok')[] // how the stand-in answers each wake in turn (entry 22); the last repeats; default ok
   filled?: boolean[]
   surfaces?: RenderSurface[] | Error // what $.session.surfaces() answers; default none (a plain -p or SDK run)
   compactCommand?: Error | 'nothing' // how the stand-in's /compact goes; default: it compacts
@@ -64,7 +64,7 @@ function host(on: On, o: Opts = {}): Host {
     toasts: () => trace.filter(x => x.startsWith('toast:')).map(x => x.slice(6)),
     plain: () => trace.filter(x => !x.startsWith('debug:')),
   }
-  let stats = 0, compacts = 0
+  let stats = 0, compacts = 0, wakeSends = 0
   on('ui.log', (_$, e) => {
     if (e.to === 'debug') {
       h.debugTries++
@@ -127,8 +127,9 @@ function host(on: On, o: Opts = {}): Host {
       return o.replay
     }
     if (kind === 'wake' && o.wake !== undefined) {
-      if (o.wake instanceof Error) throw o.wake
-      return o.wake
+      const a = nth(o.wake, wakeSends++)
+      if (a instanceof Error) throw a
+      if (a !== 'ok') return a
     }
     return { text: e.text }
   })
@@ -781,22 +782,47 @@ test('t26 a held prompt and a delivery: the replay goes out first, then the wake
   ])
 })
 
-test('t27 a refused wake is toasted and logged, with no error and no prompt box change (entry 22)', async ($, on) => {
-  const h = host(on, { wake: { drop: 'a Stop stands' } })
+test('t27 a refused wake goes to the reducer, is kept with a log line and no toast, and is sent again at the next turn end (entry 22)', async ($, on) => {
+  const h = host(on, { wake: [{ drop: 'a Stop stands' }, 'ok'] })
   await toAskTurn($, h)
   await delivered($, 'job done')
   await toCompaction($, h)
   await h.clock.settle()
-  expect(h.plain().slice(-3)).toEqual(['submit:wake', WAKE_NOT_SENT('a Stop stands'), 'log:auto-compact: wake not sent: a Stop stands'])
+  expect(h.plain().slice(-2)).toEqual(['submit:wake', 'log:auto-compact: wake not sent: a Stop stands; retrying at the end of the next turn'])
   expect(one(h, { kind: 'send', what: 'wake', result: 'refused' }).why).toBe('"a Stop stands"')
+  expect(one(h, { ev: 'wake.refused' })).toEqual(expect.objectContaining({ wake: '1', wakeretry: '1' }))
+  expect(h.toasts().filter(x => x.startsWith('Auto-compact: wake not sent'))).toEqual([])
   expect(h.fills).toEqual([])
-  expect(h.trace.filter(x => x.startsWith('log:auto-compact error'))).toEqual([])
   expect(lines(h, { ev: 'handler.error' })).toEqual([])
-  expect(lines(h, { ev: 'ask.dropped' })).toEqual([]) // not an ask's drop: the reducer is not told
+  expect(lines(h, { ev: 'ask.dropped' })).toEqual([]) // not an ask's drop
+  // The user's next turn ends: the same wake goes out again, and is accepted.
+  await $.turn.start({ text: 'hello', turnId: 'u1' })
+  await $.turn.complete(end('hi', 'u1'))
+  await h.clock.settle()
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  one(h, { kind: 'send', what: 'wake', result: 'started' })
+  await $.turn.complete(end('again', 'u2'))
+  await h.clock.settle()
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+})
+
+test('t27 a wake refused twice: the second refusal gives up with the toast and the log line (entry 22)', async ($, on) => {
+  const h = host(on, { wake: [{ drop: 'a Stop stands' }] })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await toCompaction($, h)
+  await h.clock.settle()
+  await $.turn.complete(end('hi', 'u1'))
+  await h.clock.settle()
+  expect(h.plain().slice(-3)).toEqual(['submit:wake', WAKE_NOT_SENT('a Stop stands'), 'log:auto-compact: wake not sent: a Stop stands'])
+  await $.turn.complete(end('again', 'u2'))
+  await h.clock.advance(60_000)
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  expect(lines(h, { ev: 'handler.error' })).toEqual([])
 })
 
 test('t27 a failed wake is toasted, then the error path runs (entry 22)', async ($, on) => {
-  const h = host(on, { wake: new Error('submit failed') })
+  const h = host(on, { wake: [new Error('submit failed')] })
   await toAskTurn($, h)
   await delivered($, 'job done')
   await toCompaction($, h)
@@ -847,7 +873,7 @@ test('t29 an ask turn that ends in error after a delivery: one plugin-framed wak
   one(h, { kind: 'send', what: 'wake', result: 'started' })
 })
 
-test('t30 Stop over the ask turn after a delivery: one plugin-framed wake at once; none at the next turn end (entry 22)', async ($, on) => {
+test('t30 Stop over the ask turn after a delivery, host accepts: one plugin-framed wake at once; none at the next turn end (entry 22)', async ($, on) => {
   const h = host(on)
   await toAskTurn($, h)
   await delivered($, 'job done')
@@ -861,4 +887,28 @@ test('t30 Stop over the ask turn after a delivery: one plugin-framed wake at onc
   await $.turn.complete(end('done', 'u1'))
   await h.clock.advance(60_000)
   expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(1)
+})
+
+test('t30 Stop over the ask turn after a delivery, host refuses (as it does after a person\'s Stop): no toast; an aborted turn end waits; the next answered turn end sends it once (entry 22)', async ($, on) => {
+  const STOPPED = 'the session was stopped and nobody has sent input since'
+  const h = host(on, { wake: [{ drop: STOPPED }, 'ok'] })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await $.turn.complete(end('', 'ask1', { reason: 'aborted' }))
+  await h.clock.settle()
+  one(h, { kind: 'send', what: 'wake', result: 'refused' })
+  expect(h.toasts().filter(x => x.startsWith('Auto-compact: wake not sent'))).toEqual([])
+  await $.turn.complete(end('', 'u0', { reason: 'aborted' }))
+  await h.clock.settle()
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(1)
+  await $.turn.start({ text: 'carry on', turnId: 'u1' })
+  await $.turn.complete(end('done', 'u1'))
+  await h.clock.settle()
+  const sent = h.submits.filter(x => x.text === buildWake())
+  expect(sent).toHaveLength(2)
+  expect(sent[1]?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
+  one(h, { kind: 'send', what: 'wake', result: 'started' })
+  await $.turn.complete(end('later', 'u2'))
+  await h.clock.advance(60_000)
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
 })

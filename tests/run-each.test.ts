@@ -32,7 +32,7 @@ test('keptAfterError: dispatch keeps the replay and the wake after a throw, and 
     { type: 'banner', text: null },
     { type: 'toast', text: 'Auto-compacted 1 -> 0' },
     { type: 'submitUser', text: 'held' },
-    { type: 'submitWake' },
+    { type: 'submitWake', id: 1 },
   ]
   const ran: string[] = []
   const run = async (e: Effect) => {

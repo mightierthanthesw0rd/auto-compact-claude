@@ -18,7 +18,7 @@ const ASK_TEXT = 'The auto-compact plugin sent a message:\n[auto-compact ask]\nC
 const WAKE_TEXT = 'The auto-compact plugin sent a message:\n[auto-compact wake]\nA message arrived.'
 const CLEAR_BANNER = { type: 'banner', text: null }
 const SCHEDULE = { type: 'scheduleCompact', delayMs: 1000 }                  // ref 1.5 COMPACT_DELAY_MS
-const WAKE = { type: 'submitWake' }
+const WAKE = expect.objectContaining({ type: 'submitWake' })   // carries the wake's id (see 'a refused wake' below)
 const toast = (text: string) => ({ type: 'toast', text })
 const USER = (text: string) => ({ type: 'submitUser', text })                // ref 1.10 Release, 2.6.10
 
@@ -304,5 +304,122 @@ describe('every way a run ends', () => {
     expect(wakes(t.effects)).toEqual([WAKE])
     const later = run(t.state, [{ type: 'command.pause' }, { type: 'command.pause' }])
     expect(prompts(later.effects)).toEqual([])
+  })
+})
+
+// --- A refused wake (entry 22): a person's Stop makes the host refuse input until they send some ---------------
+
+const refused = (id: number, reason = 'the session was stopped and nobody has sent input since'): Event => ({ type: 'wake.refused', id, reason })
+const FIRST_REFUSAL_LOG = (why: string) => ({ type: 'log', text: `auto-compact: wake not sent: ${why}; retrying at the end of the next turn` })
+const GIVE_UP = (why: string) => [
+  { type: 'toast', text: `Auto-compact: wake not sent: ${why}. A message that arrived during the handoff may still need handling.` },
+  { type: 'log', text: `auto-compact: wake not sent: ${why}` },
+]
+const STOPPED = 'the session was stopped and nobody has sent input since'
+// An aborted ask turn after a delivery: the wake goes out at once, as wake 1.
+const abortedWithWake = () => run(inAskTurn(), [JOB, end(200000, { reason: 'aborted', answer: '' })])
+
+describe('a refused wake is retried once, at the next turn end that is not aborted, or the run\'s end', () => {
+  test('the wake carries an id, one more than the last; the state remembers it as awaiting an answer', () => {
+    const t = abortedWithWake()
+    expect(t.effects).toEqual([{ type: 'submitWake', id: 1 }])
+    expect(t.state).toMatchObject({ wake: false, wakeSeq: 1, wakeOut: true, wakeRetry: false })
+  })
+  test('refused after a Stop: kept, a log line but no toast; an aborted next turn end does not send it; the next answered one does, once', () => {
+    let t = run(abortedWithWake().state, [refused(1)])
+    expect(t.state).toMatchObject({ wake: true, wakeRetry: true })
+    expect(t.effects).toEqual([FIRST_REFUSAL_LOG(STOPPED)])
+    t = run(t.state, [end(200000, { reason: 'aborted', answer: '' })])
+    expect(prompts(t.effects)).toEqual([])
+    expect(t.state.wake).toBe(true)
+    // A subagent's turn end is not the user's: nothing.
+    t = run(t.state, [end(200000, { isMainAgent: false, answer: 'sub' })])
+    expect(prompts(t.effects)).toEqual([])
+    t = run(t.state, [end(200000, { answer: 'reply' })])
+    expect(t.effects).toEqual([{ type: 'submitWake', id: 2 }])
+    expect(t.state).toMatchObject({ phase: 'ASKING', wake: false, wakeSeq: 2, wakeRetry: true })
+    // The next turn end ends the run as a not-now: no third send.
+    t = run(t.state, [end(200000, { answer: 'reply 2' })])
+    expect(t.state.phase).toBe('BACKOFF')
+    expect(prompts(t.effects)).toEqual([])
+  })
+  test('refused, then the run ends first (a pause): sent once at the run\'s end, none at the next turn end', () => {
+    let t = run(abortedWithWake().state, [refused(1), { type: 'command.pause' }])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+    t = run(t.state, [end(undefined, { answer: 'reply' })])
+    expect(prompts(t.effects)).toEqual([])
+  })
+  test('a resume is neither a turn end nor a run end: the kept wake waits', () => {
+    let t = run(inAskTurn(), [JOB, { type: 'command.pause' }, end(200000, { reason: 'aborted', answer: '' })])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 1 }])
+    t = run(t.state, [refused(1), { type: 'command.pause' }])
+    expect(t.state).toMatchObject({ phase: 'WATCH', wake: true })
+    expect(prompts(t.effects)).toEqual([])
+    t = run(t.state, [end(undefined, { answer: 'reply' })])
+    expect(t.effects).toEqual([{ type: 'submitWake', id: 2 }])
+  })
+  test('the retry refused too: give up with the toast and the log line; nothing more is sent', () => {
+    let t = run(abortedWithWake().state, [refused(1), end(200000, { answer: 'reply' })])
+    t = run(t.state, [refused(2, 'a Stop stands')])
+    expect(t.effects).toEqual(GIVE_UP('a Stop stands'))
+    expect(t.state).toMatchObject({ wake: false, wakeRetry: false })
+    t = run(t.state, [end(200000, { answer: 'reply 2' }), { type: 'command.pause' }, end(undefined, { answer: 'reply 3' })])
+    expect(prompts(t.effects)).toEqual([])
+  })
+  test('a refusal after a reset is ignored: no wake comes back', () => {
+    let t = run(abortedWithWake().state, [{ type: 'reset' }])
+    t = run(t.state, [refused(1)])
+    expect(t.state).toEqual({ ...initialState(), wakeSeq: 1 })
+    expect(t.effects).toEqual([])
+    t = run(t.state, [end(undefined, { answer: 'reply' })])
+    expect(prompts(t.effects)).toEqual([])
+  })
+  test('a refusal of an older wake (a newer one was sent since) is ignored', () => {
+    // Wake 1 goes out and is accepted; a later run sends wake 2; a late refusal names wake 1.
+    let t = run(abortedWithWake().state, [{ type: 'command.pause' }, { type: 'command.pause' }])
+    t = run({ ...t.state, ...inAskTurn(), wakeSeq: t.state.wakeSeq, wakeOut: true }, [JOB, ...NOT_NOW])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+    const before = t.state
+    t = run(t.state, [refused(1)])
+    expect(t.state).toEqual(before)
+    expect(t.effects).toEqual([])
+  })
+  test('an accepted immediate wake after an abort (another plugin\'s $.turn.abort, which the host does not refuse) sends no second one', () => {
+    let t = abortedWithWake()
+    t = run(t.state, [end(200000, { answer: 'reply' }), end(200000, { answer: 'reply 2' })])
+    expect(prompts(t.effects)).toEqual([])
+    expect(t.state.phase).toBe('BACKOFF')
+  })
+  test('a retried wake that went out is done: the next run\'s wake is a fresh one, retried again if refused', () => {
+    let t = run(abortedWithWake().state, [refused(1), end(200000, { answer: 'reply' })])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+    t = run(t.state, [end(200000, { answer: 'reply 2' })])   // the run ends (BACKOFF)
+    // A new run: its ask turn takes a delivery and ends with a not-now: wake 3.
+    t = run({ ...t.state, phase: 'ASKING', mode: 'normal', tokensAtAsk: 200000, runStartMs: 500 }, [askStart('a2'), notice('n', false, { turnId: 'a2' }), ...NOT_NOW])
+    expect(wakes(t.effects)).toEqual([{ type: 'submitWake', id: 3 }])
+    t = run(t.state, [refused(3)])
+    expect(t.effects).toEqual([FIRST_REFUSAL_LOG(STOPPED)])
+    expect(t.state).toMatchObject({ wake: true, wakeRetry: true })
+  })
+  test('a kept wake while the run is COMPACTING: a turn end neither sends it nor replays held prompts early; the run\'s end sends it', () => {
+    let t = run(abortedWithWake().state, [refused(1)])
+    // The user's next turn writes a handoff: the run goes COMPACTING; a prompt typed in the wait is held.
+    t = run(t.state, [end(200000, { answer: READY })])
+    expect(t.state).toMatchObject({ phase: 'COMPACTING', wake: true })
+    expect(prompts(t.effects)).toEqual([])
+    t = run(t.state, [submit('typed in the wait'), end(200000, { answer: 'another turn' })])
+    expect(prompts(t.effects)).toEqual([])
+    expect(t.state.held).toEqual(['typed in the wait'])
+    t = run(t.state, [check(true), CALLED, done()])
+    expect(prompts(t.effects)).toEqual([USER('typed in the wait'), { type: 'submitWake', id: 2 }])
+  })
+  test('a refusal while a newer delivery already made the wake due again: kept as one wake, with a log line', () => {
+    let t = abortedWithWake()
+    // A new run's ask turn takes a delivery before the refusal of wake 1 arrives (no wake sent since).
+    t = run({ ...t.state, phase: 'ASKING', mode: 'normal', tokensAtAsk: 200000, runStartMs: 500 }, [askStart('a2'), notice('n', false, { turnId: 'a2' })])
+    expect(t.state).toMatchObject({ wake: true, wakeSeq: 1 })
+    t = run(t.state, [refused(1)])
+    expect(t.state).toMatchObject({ wake: true, wakeRetry: true })
+    expect(t.effects).toEqual([FIRST_REFUSAL_LOG(STOPPED)])
   })
 })
