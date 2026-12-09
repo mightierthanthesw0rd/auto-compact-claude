@@ -827,3 +827,14 @@ test('t28 Claude Code Desktop: the wake follows a compaction through /compact (e
   expect(h.trace).toContain('command:compact')
   expect(h.plain().filter(x => x !== 'surfaces').slice(-2)).toEqual(['toast:Auto-compacted 250000 -> 20000', 'submit:wake'])
 })
+
+test('t29 non-interactive session with no surface: a delivery into a running turn does nothing (entries 13, 22)', async ($, on) => {
+  const h = host(on)
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  expect(await delivered($, 'job done', { turnId: 't1' })).toEqual({ text: 'job done' })
+  await $.turn.complete(end('ok', 't1'))
+  await h.clock.advance(60_000)
+  expect(h.plain().filter(x => x !== 'surfaces')).toEqual(['submit:task-notification:job done'])
+  expect(h.debug()).toHaveLength(1) // the load line only (deviation 16)
+})

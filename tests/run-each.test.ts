@@ -1,5 +1,6 @@
 import { test, expect } from 'claude-code/testing'
-import { runEach } from '../hooks/lib/run-each'
+import { keptAfterError, runEach } from '../hooks/lib/run-each'
+import type { Effect } from '../hooks/lib/reducer'
 
 // Review M4: an effect that throws must not drop a replay (submitUser) queued after it. The kit skips a
 // throwing ui.* or state hook, so no effect can be made to throw through the stand-in host; the loop is
@@ -23,4 +24,21 @@ test('runEach: after a throw, only the kept items run, then the first error is r
 test('runEach: a kept item that throws after the first error does not replace it', async () => {
   const run = async (x: string) => { throw new Error(`${x} failed`) }
   await expect(runEach(['toast', 'submitUser'], run, keepReplay)).rejects.toThrow('toast failed')
+})
+
+// Entry 22: the wake's flag is cleared in the same result that carries submitWake, so dispatch keeps it too.
+test('keptAfterError: dispatch keeps the replay and the wake after a throw, and nothing else (review M4; entry 22)', async () => {
+  const effects: Effect[] = [
+    { type: 'banner', text: null },
+    { type: 'toast', text: 'Auto-compacted 1 -> 0' },
+    { type: 'submitUser', text: 'held' },
+    { type: 'submitWake' },
+  ]
+  const ran: string[] = []
+  const run = async (e: Effect) => {
+    ran.push(e.type)
+    if (e.type === 'banner') throw new Error('banner failed')
+  }
+  await expect(runEach(effects, run, keptAfterError)).rejects.toThrow('banner failed')
+  expect(ran).toEqual(['banner', 'submitUser', 'submitWake'])
 })

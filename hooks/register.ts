@@ -6,7 +6,7 @@ import { PLUGIN_VERSION } from './lib/constants'
 import { formatAdapterLine, formatEventLine, formatLoadLine } from './lib/debug-line'
 import type { Config, Effect, Event, State } from './lib/reducer'
 import { first60, initialState, normalizeConfig, reduce } from './lib/reducer'
-import { runEach } from './lib/run-each'
+import { keptAfterError, runEach } from './lib/run-each'
 
 // The adapter: engine events in, reducer events out; reducer effects run through `$`.
 // Every decision on the mod's state is the reducer's; this file only translates.
@@ -79,14 +79,15 @@ function debug($: Api, line: () => string): void {
 // Reduce, store the result, run its effects; returns the effects (the command hooks read `reply`).
 // `seen` gets the effects before any runs, so a caller learns them even if one then throws.
 // Review M4: once an effect throws, the rest are skipped except a replay (submitUser), whose text the
-// stored state no longer holds; then the first error goes to the caller's error path.
+// stored state no longer holds, and the wake (submitWake, entry 22), whose flag the stored state has cleared;
+// then the first error goes to the caller's error path.
 async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void): Promise<Effect[]> {
   const before = current
   const r = reduce(current, event, cfg)
   current = r.state
   debug($, () => formatEventLine(loadId, before, event, r.state, r.effects))
   seen?.(r.effects)
-  await runEach(r.effects, effect => runEffect($, effect), effect => effect.type === 'submitUser')
+  await runEach(r.effects, effect => runEffect($, effect), keptAfterError)
   return r.effects
 }
 

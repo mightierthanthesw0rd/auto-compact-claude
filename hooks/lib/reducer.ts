@@ -164,7 +164,10 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 //      token gate.
 // Decision 35: a main-agent turn end while askTurnId is set is the ask turn's end (any reason). It
 // clears askTurnId, and releases the held prompts unless the run is now COMPACTING (they are then
-// released when that run ends, through settle). The wake, if due, goes out with them (entry 22).
+// released when that run ends, through settle). The wake, if due, goes out with them (entry 22), but while
+// the run still waits in ASKING only when nothing else will start a turn: in normal mode after an ending of
+// `error` or `refusal`, or an answer with no marker. After `aborted` (the user pressed Stop) the user is there,
+// and in forced mode a re-ask follows; the flag then waits for the run's end (entry 22, decision 1).
 // `failures` (R12) is reset to 0 only on evidence that the cycle works: a parsed HANDOFF-READY or
 // NOT-NOW marker on a handled turn end, in any phase except PAUSED. A plain turn end, or one with
 // MEMORY-WRITTEN lines alone, keeps the count, so three failed asks in a row pause (spec 8).
@@ -178,7 +181,9 @@ function onTurnComplete(
 ): Result {
   if (!e.isMainAgent || state.askTurnId === null) return onTurnEnd(state, e, cfg)
   const r = onTurnEnd({ ...state, askTurnId: null }, e, cfg)
-  return r.state.phase === 'COMPACTING' ? r : release(r)
+  if (r.state.phase === 'COMPACTING') return r
+  const waiting = r.state.phase === 'ASKING'
+  return release(r, !waiting || (r.state.mode !== 'forced' && e.reason !== 'aborted'))
 }
 
 function onTurnEnd(
@@ -376,13 +381,14 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
 // would block the compact call; the run's end releases it), and the result sends no ask (the forced re-ask starts
 // a turn itself, and its own turn could consume a message too: the run's end wakes once for both). After the
 // replay, so the user's own words come first and the wake's turn sees them.
-function release(r: Result): Result {
+// `wakeOk` false keeps the flag for a later release (onTurnComplete, decision 1).
+function release(r: Result, wakeOk = true): Result {
   let { state, effects } = r
   if (state.held.length > 0) {
     effects = [...effects, { type: 'submitUser', text: state.held.join('\n\n') }]
     state = { ...state, held: [] }
   }
-  const due = state.wake && state.askTurnId === null && state.phase !== 'COMPACTING' && !effects.some(x => x.type === 'submitAsk')
+  const due = wakeOk && state.wake && state.askTurnId === null && state.phase !== 'COMPACTING' && !effects.some(x => x.type === 'submitAsk')
   if (due) {
     effects = [...effects, { type: 'submitWake' }]
     state = { ...state, wake: false }
