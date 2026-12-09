@@ -25,6 +25,7 @@ export type State = {
   turnStartMs: number | null    // the clock at the latest main-agent turn start (a handoff run by hand is checked against it)
   fallbackCheck: boolean        // the file check out now is the forced fallback's: a failure ends the run (entry 18)
   runHandoffPath: string | null // the last valid handoff path a HANDOFF-READY named in this run, checked or not (entry 18)
+  wake: boolean                 // a message not held was delivered into the ask turn and so went unhandled; one wake follows (entry 22)
 }
 export type Event =
   | { type: 'turn.complete'; nowMs: number; isMainAgent: boolean; reason: 'answer' | 'aborted' | 'refusal' | 'error'; tokens?: number; answer: string }
@@ -36,7 +37,7 @@ export type Event =
   | { type: 'command.now'; nowMs: number; focus?: string; tokens?: number }
   | { type: 'command.pause' }
   | { type: 'turn.start'; isMainAgent: boolean; text: string; turnId: string; nowMs: number }   // cancels a countdown (decision 41); clears the memory band unless it is a plugi
-  | { type: 'prompt.submit'; text: string; turnId?: string; fromComposer: boolean; isCommand: boolean; hasAttachments: boolean; isMeta: boolean }   // a prompt ab
+  | { type: 'prompt.submit'; text: string; turnId?: string; fromComposer: boolean; isCommand: boolean; hasAttachments: boolean; isMeta: boolean; fromSelf: boolean }   // a prompt ab
   | { type: 'ask.dropped'; reason: string; nowMs: number }   // the engine refused the ask: `$.prompt.submit` resolved `{ drop }` (decision 53)
   | { type: 'handler.error'; message: string }
   | { type: 'reset' }
@@ -55,6 +56,7 @@ export type Effect =
   | { type: 'reply'; text: string }
   | { type: 'holdPrompt' }                                     // drop the prompt being submitted: it is held (decision 35)
   | { type: 'submitUser'; text: string }                       // replay held prompts as Alden's own message (decision 35)
+  | { type: 'submitWake' }                                     // the wake after a run, as the plugin's own message (entry 22)
 
 const DEFAULTS: Config = {
   softThreshold: 200_000,
@@ -87,6 +89,7 @@ export function initialState(): State {
     turnStartMs: null,
     fallbackCheck: false,
     runHandoffPath: null,
+    wake: false,
   }
 }
 
@@ -161,7 +164,7 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 //      token gate.
 // Decision 35: a main-agent turn end while askTurnId is set is the ask turn's end (any reason). It
 // clears askTurnId, and releases the held prompts unless the run is now COMPACTING (they are then
-// released when that run ends, through settle).
+// released when that run ends, through settle). The wake, if due, goes out with them (entry 22).
 // `failures` (R12) is reset to 0 only on evidence that the cycle works: a parsed HANDOFF-READY or
 // NOT-NOW marker on a handled turn end, in any phase except PAUSED. A plain turn end, or one with
 // MEMORY-WRITTEN lines alone, keeps the count, so three failed asks in a row pause (spec 8).
@@ -338,7 +341,8 @@ type SettleOpts = {
 // - BACKOFF starts a backoff at nowMs; WATCH and PAUSED clear it.
 // - Lead effects: cancelTimers when leaving COUNTDOWN, banner null when leaving ASKING, COUNTDOWN or
 //   COMPACTING (both always with clearUi), then the case's own effects.
-// - Last, the held prompts are released (decision 35); reset discards them before it settles.
+// - Last, the held prompts are released (decision 35), then the wake if one is due (entry 22); reset discards
+//   both before it settles.
 function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Result {
   const phase: Phase = state.returnToPaused ? 'PAUSED' : target
   const lead: Effect[] = []
@@ -367,12 +371,23 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
 
 // Decision 35: the held prompts, if any, go out as one message (blank line between, in order) after
 // the result's own effects, and the list is cleared.
+// Entry 22: then the wake, if a message was delivered into the ask turn, once nothing else will start a turn for it:
+// the ask turn is over (a later delivery into it would need a second wake), the run is not compacting (a turn
+// would block the compact call; the run's end releases it), and the result sends no ask (the forced re-ask starts
+// a turn itself, and its own turn could consume a message too: the run's end wakes once for both). After the
+// replay, so the user's own words come first and the wake's turn sees them.
 function release(r: Result): Result {
-  if (r.state.held.length === 0) return r
-  return {
-    state: { ...r.state, held: [] },
-    effects: [...r.effects, { type: 'submitUser', text: r.state.held.join('\n\n') }],
+  let { state, effects } = r
+  if (state.held.length > 0) {
+    effects = [...effects, { type: 'submitUser', text: state.held.join('\n\n') }]
+    state = { ...state, held: [] }
   }
+  const due = state.wake && state.askTurnId === null && state.phase !== 'COMPACTING' && !effects.some(x => x.type === 'submitAsk')
+  if (due) {
+    effects = [...effects, { type: 'submitWake' }]
+    state = { ...state, wake: false }
+  }
+  return state === r.state ? r : { state, effects }
 }
 
 // The first 60 characters (code points) of a held prompt, for its toasts (the adapter's too).
@@ -536,13 +551,19 @@ function onTurnStart(state: State, e: Extract<Event, { type: 'turn.start' }>): R
 // wait between the handoff reply and the compact call (steps verifying and scheduled), is held (dropped
 // here, replayed when the run ends). A command, attachments, a meta prompt, or any other origin passes;
 // so does every prompt at any other time (an idle one has no turnId).
+// Entry 22: a prompt that passes into the ask turn and was not typed at the prompt (a background task's notice, a
+// subagent's report, another plugin's message) is consumed there unhandled, so it sets `wake`. Not counted: anything
+// from the composer (a person is there), a command (it runs in a turn of its own), and this plugin's own prompts.
 function onPromptSubmit(state: State, e: Extract<Event, { type: 'prompt.submit' }>): Result {
   // extended hold (docs/deviations.md)
   const plain = e.fromComposer && !e.isCommand && !e.hasAttachments && !e.isMeta
   const overAsk = e.turnId !== undefined && e.turnId === state.askTurnId
   const inWait = state.phase === 'COMPACTING' && (state.compact === 'verifying' || state.compact === 'scheduled')
   const hold = plain && (overAsk || inWait)
-  if (!hold) return { state, effects: [] }
+  if (!hold) {
+    const consumed = overAsk && !e.fromComposer && !e.isCommand && !e.fromSelf
+    return { state: consumed && !state.wake ? { ...state, wake: true } : state, effects: [] }
+  }
   return {
     state: { ...state, held: [...state.held, e.text] },
     effects: [{ type: 'holdPrompt' }, { type: 'toast', text: `Held until after compaction: ${first60(e.text)}` }],
@@ -674,13 +695,14 @@ function onHandlerError(state: State, e: Extract<Event, { type: 'handler.error' 
 }
 
 // Back to a fresh state. PAUSED stays PAUSED untouched; a run started from PAUSED returns to PAUSED.
-// Held prompts belong to the session that ended: they are discarded, one toast each (decision 35).
+// Held prompts belong to the session that ended: they are discarded, one toast each (decision 35). So is a
+// pending wake, silently (entry 22): what it followed up belonged to that session too.
 function onReset(state: State): Result {
   const discard: Effect[] = state.held.map(text => ({
     type: 'toast',
     text: `Held message discarded (session changed): ${first60(text)}`,
   }))
-  const cleared: State = { ...state, askTurnId: null, held: [], dropNoticed: false }
+  const cleared: State = { ...state, askTurnId: null, held: [], dropNoticed: false, wake: false }
   if (state.phase === 'PAUSED' && !state.returnToPaused) return { state: cleared, effects: discard }
   const settled = settle(cleared, 'WATCH', { clearUi: true })
   const effects: Effect[] = [...settled.effects]

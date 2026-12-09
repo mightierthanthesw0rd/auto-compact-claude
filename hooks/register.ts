@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, FsStat, Register, SessionCompactResult, Timer } from 'claude-code'
 
-import { buildAsk, buildCompactInstructions } from './lib/ask'
+import { buildAsk, buildCompactInstructions, buildWake } from './lib/ask'
 import { PLUGIN_VERSION } from './lib/constants'
 import { formatAdapterLine, formatEventLine, formatLoadLine } from './lib/debug-line'
 import type { Config, Effect, Event, State } from './lib/reducer'
@@ -17,6 +17,8 @@ type Api = EngineInterface
 type CompactOutcome = Extract<Event, { type: 'compact.result' }>['result']
 
 const COMMANDS = { now: 'auto-compact:now', pause: 'auto-compact:pause' } as const
+// This plugin's name as the host stamps it on the plugin's own prompts (`origin.name`; docs/host-facts.md row 5).
+const PLUGIN_NAME = 'auto-compact'
 const HOLD_REASON = 'held by auto-compact until the compaction finishes'
 const MEMORY_PREFIX = '[auto-compact ▸ memory]'
 
@@ -190,13 +192,28 @@ function submitAsk($: Api, effect: Extract<Effect, { type: 'submitAsk' }>): void
   // Not awaited: the ask's turn starts only once the session is idle. Deferred to a 0 ms timer of
   // its own because the host refuses `prompt.submit` made inside a `command.run` hook. Not kept in
   // `timers`: once the reducer has asked, the ask goes out, as an undeferred submit would.
-  $.clock.after(0, () => send($, { text }))
+  $.clock.after(0, () => send($, 'ask', { text }))
 }
 
 // The held prompts' replay (decision 35): Alden's own words (asUser), sent the same way as the ask
 // (not awaited, deferred: a release can come from `command.run`, e.g. /auto-compact:pause).
 function submitUser($: Api, text: string): void {
-  $.clock.after(0, () => send($, { text, asUser: true }))
+  $.clock.after(0, () => send($, 'replay', { text, asUser: true }))
+}
+
+// The wake after a run (docs/deviations.md entry 22): framed as this plugin's message, never asUser, so it carries
+// none of the user's authority. Sent the same way as the ask and the replay, after them when they go out together.
+function submitWake($: Api): void {
+  $.clock.after(0, () => send($, 'wake', { text: buildWake() }))
+}
+
+// A wake that did not go out: the session may sit idle with a message unhandled, so the person is told.
+function wakeNotSent($: Api, why: string): void {
+  try {
+    $.ui.toast(`Auto-compact: wake not sent: ${why}. A message that arrived during the handoff may still need handling.`)
+  } catch {
+    // The log line or the error path still reports it.
+  }
 }
 
 // A failed replay must not lose Alden's text (ruling R21): it is toasted, and put back in the prompt
@@ -204,8 +221,10 @@ function submitUser($: Api, text: string): void {
 // A refused submit resolves `{ drop: reason }` instead of rejecting (PromptSubmitResult, decision 53):
 // the ask's drop is the reducer's to settle (`ask.dropped`); a replay's drop is only reported, as a
 // rejection's toast is, but it is not a handler error (no state changes).
-function send($: Api, input: { text: string; asUser?: true }): void {
-  const what = input.asUser === true ? 'replay' : 'ask'
+// The wake (entry 22) is reported like a replay, with its own toast and no prompt box change (nobody typed it): a
+// refusal is a toast and a log line, a rejection a toast and then the error path. The reducer cleared its flag
+// when it asked, so neither is sent again.
+function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; asUser?: true }): void {
   const notDelivered = async (): Promise<void> => {
     try {
       $.ui.toast(`Held message not delivered: ${first60(input.text)}`)
@@ -216,15 +235,21 @@ function send($: Api, input: { text: string; asUser?: true }): void {
   }
   const failed = async (err: unknown): Promise<void> => {
     debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'failed', why: message(err) }))
-    if (input.asUser === true) await notDelivered()
+    if (what === 'replay') await notDelivered()
+    if (what === 'wake') wakeNotSent($, message(err))
     return fail($, err)
   }
   const refused = async (reason: string): Promise<void> => {
     debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'refused', why: reason }))
     try {
-      if (input.asUser === true) {
+      if (what === 'replay') {
         await notDelivered()
         $.ui.log(`auto-compact: held message not sent: ${reason}`)
+        return
+      }
+      if (what === 'wake') {
+        wakeNotSent($, reason)
+        $.ui.log(`auto-compact: wake not sent: ${reason}`)
         return
       }
       await dispatch($, { type: 'ask.dropped', reason, nowMs: await $.clock.now() })
@@ -296,7 +321,7 @@ async function clearHeld($: Api, text: string): Promise<void> {
 // Decision 35, extended hold (docs/deviations.md): the reducer decides whether a prompt is held (over the ask turn, or in the wait before the compact call); true when it was (the hook then drops it).
 async function screenPrompt(
   $: Api,
-  e: { text: string; turnId?: string; origin: { kind: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
+  e: { text: string; turnId?: string; origin: { kind: string; name?: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
 ): Promise<boolean> {
   let held = false
   try {
@@ -310,6 +335,8 @@ async function screenPrompt(
         isCommand: e.command !== undefined,
         hasAttachments: (e.attachments?.length ?? 0) > 0,
         isMeta: e.isMeta === true,
+        // The wake after a run (entry 22): this plugin's own prompts (ask, replay, wake) are never a delivery.
+        fromSelf: e.origin.kind === 'plugin' && e.origin.name === PLUGIN_NAME,
       },
       effects => {
         held = effects.some(x => x.type === 'holdPrompt')
@@ -379,6 +406,9 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
     }
     case 'submitUser':
       submitUser($, effect.text)
+      return
+    case 'submitWake':
+      submitWake($)
       return
     case 'holdPrompt':
     case 'reply':

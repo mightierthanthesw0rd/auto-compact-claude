@@ -4,6 +4,8 @@
 
 A Claude Code plugin. It watches the size of the context. When the context passes a threshold, it asks Claude to write a handoff file, compacts the session, and points the new session at the handoff. After compaction Claude carries on only with work you already gave it the go-ahead for; anything else waits for you.
 
+If a message arrives while Claude writes the handoff (a background task's notice, a subagent's report), that turn does no other work, so the message goes unhandled there. When the run ends the plugin sends one wake message so Claude handles it. The wake comes from the plugin, not from you, and is not a go-ahead.
+
 ## Install
 
 A longer guide, with a settings walkthrough and troubleshooting, is in `INSTALL.html` (open it in a browser).
@@ -81,6 +83,7 @@ Do this in any clone used to work on this plugin. Its sessions print marker line
 - Held messages are thrown away on `/clear`, on a resume, and on a plugin reload.
 - A held message and a message typed during the compaction can reach the model in either order.
 - If a held message cannot be sent after the compaction, a toast shows its first 60 characters and the full text goes back in the prompt box, but only if the box is empty.
+- If the wake cannot be sent, a toast says so; a message that arrived during the handoff may then wait for you. A `/clear`, a resume or a plugin reload drops a pending wake.
 - The plugin does nothing where no screen is attached (`claude -p` and SDK scripts). It does run in Claude Code Desktop, which drives Claude Code through the SDK but attaches a screen; there it compacts by running `/compact` itself, because the host refuses the plugin's direct compaction call in SDK sessions.
 
 ## Testing a change

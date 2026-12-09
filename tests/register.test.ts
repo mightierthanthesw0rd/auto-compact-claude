@@ -1,6 +1,7 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type { FsStat, On, PromptSubmitInput, RenderSurface, SessionCompactResult } from 'claude-code'
+import { buildWake, WAKE_TAG } from '../hooks/lib/ask'
 
 // Adapter tests (design item 23) against the kit's stand-in host. Expected values come from
 // ref 2.5 (with 1.x and Appendix B for exact texts) for the original behavior, and from design
@@ -26,6 +27,7 @@ type Opts = {
   stat?: Stat[] // answered in order; the last repeats. Default: a file written at the moment of the stat
   compact?: Compact[]
   replay?: Submit // how the stand-in answers a replay (asUser) submit
+  wake?: Submit // how the stand-in answers the wake after a run (docs/deviations.md entry 22)
   filled?: boolean[]
   surfaces?: RenderSurface[] | Error // what $.session.surfaces() answers; default none (a plain -p or SDK run)
   compactCommand?: Error | 'nothing' // how the stand-in's /compact goes; default: it compacts
@@ -114,11 +116,19 @@ function host(on: On, o: Opts = {}): Host {
   })
   on('prompt.submit', (_$, e) => {
     h.submits.push(e)
-    const kind = e.origin.kind === 'plugin' ? ('asUser' in e.origin && e.origin.asUser ? 'user' : 'ask') : e.origin.kind
-    trace.push(kind === 'ask' ? 'submit:ask' : `submit:${kind}:${e.text}`)
+    // This plugin's own submits: the replay (asUser), the wake (its tag) or the ask. Another plugin's is `plugin:<name>`.
+    const own = e.origin.kind === 'plugin' && e.origin.name === 'auto-compact'
+    const kind = !own
+      ? e.origin.kind === 'plugin' ? `plugin:${e.origin.name}` : e.origin.kind
+      : 'asUser' in e.origin && e.origin.asUser ? 'user' : e.text.startsWith(WAKE_TAG) ? 'wake' : 'ask'
+    trace.push(kind === 'ask' || kind === 'wake' ? `submit:${kind}` : `submit:${kind}:${e.text}`)
     if (kind === 'user' && o.replay !== undefined) {
       if (o.replay instanceof Error) throw o.replay
       return o.replay
+    }
+    if (kind === 'wake' && o.wake !== undefined) {
+      if (o.wake instanceof Error) throw o.wake
+      return o.wake
     }
     return { text: e.text }
   })
@@ -146,7 +156,7 @@ const typed = ($: Engine, text: string, turnId?: string) =>
 const command = ($: Engine, name: 'now' | 'pause', args = '') => $.command.run({ command: `auto-compact:${name}`, args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
 
 const lastAsk = (h: Host): string => {
-  const ask = h.submits.filter(s => s.origin.kind === 'plugin' && !('asUser' in s.origin)).at(-1)
+  const ask = h.submits.filter(s => s.origin.kind === 'plugin' && !('asUser' in s.origin) && !s.text.startsWith(WAKE_TAG)).at(-1)
   if (ask === undefined) throw new Error('no ask was submitted')
   return ask.text
 }
@@ -701,4 +711,119 @@ test('t24 a refused replay leaves a prompt box that already holds text alone (re
   await h.clock.settle()
   expect(h.fills.slice(before)).toEqual([])
   expect(h.box.text).toBe('typed since')
+})
+
+// --- t25-t28, the wake after a run (docs/deviations.md entry 22) ----------------------------------------------
+
+const WAKE_NOT_SENT = (why: string) => `toast:Auto-compact: wake not sent: ${why}. A message that arrived during the handoff may still need handling.`
+// A delivery into the running ask turn that is not typed at the prompt (host types: PromptOrigin 'task-notification',
+// "delivered into a running turn (`turnId` set)").
+const delivered = ($: Engine, text: string, over: Partial<PromptSubmitInput> = {}) =>
+  $.prompt.submit({ text, wait: false, origin: { kind: 'task-notification' }, turnId: 'ask1', ...over })
+
+for (const [label, over] of [['a background job notice', {}], ['a meta delivery (a subagent report)', { isMeta: true as const }]] as const) {
+  test(`t25 ${label} delivered into the ask turn passes, and one wake follows the compaction (entry 22)`, async ($, on) => {
+    const h = host(on)
+    await toAskTurn($, h)
+    expect(await delivered($, 'job done', over)).toEqual({ text: 'job done' }) // passed, not held
+    expect(one(h, { ev: 'prompt.submit' })).toEqual(expect.objectContaining({ ph: 'ASKING>ASKING', held: '0', wake: '1', fx: '-' }))
+    await toCompaction($, h)
+    await h.clock.settle()
+    expect(h.plain().slice(-3)).toEqual(['banner:null', 'toast:Auto-compacted 250000 -> 20000', 'submit:wake'])
+    const wake = h.submits.at(-1)
+    expect(wake?.text).toBe(buildWake())
+    // Framed as the plugin's message, not the user's own words: no asUser.
+    expect(wake?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
+    expect(one(h, { ev: 'compact.result' })).toEqual(expect.objectContaining({ wake: '0', fx: 'banner,toast,submitWake' }))
+    one(h, { kind: 'send', what: 'wake', result: 'started' })
+    expect(h.submits.filter(s => s.text === buildWake())).toHaveLength(1)
+  })
+}
+
+test('t25 no delivery into the ask turn: no wake (entry 22)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  await delivered($, 'idle notice', { turnId: undefined }) // starts its own turn: not consumed by the ask turn
+  await toCompaction($, h)
+  await h.clock.settle()
+  expect(h.trace).not.toContain('submit:wake')
+  expect(lines(h, { kind: 'send', what: 'wake' })).toEqual([])
+})
+
+test('t26 the plugin\'s own prompt over the ask turn is not a delivery; another plugin\'s is (entry 22)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  await delivered($, 'mine', { origin: { kind: 'plugin', name: 'auto-compact' } })
+  await delivered($, 'mine too', { origin: { kind: 'plugin', name: 'auto-compact', asUser: true } })
+  expect(lines(h, { ev: 'prompt.submit', wake: '1' })).toEqual([])
+  await delivered($, 'theirs', { origin: { kind: 'plugin', name: 'lab' } })
+  expect(lines(h, { ev: 'prompt.submit', wake: '1' })).toHaveLength(1)
+})
+
+test('t26 a held prompt and a delivery: the replay goes out first, then the wake (entry 22)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await typed($, 'first', 'ask1')
+  await h.clock.settle()
+  await toCompaction($, h)
+  await h.clock.settle()
+  expect(h.plain().filter(x => x.startsWith('submit:') || x.startsWith('toast:')).slice(-3)).toEqual([
+    'toast:Auto-compacted 250000 -> 20000',
+    'submit:user:first',
+    'submit:wake',
+  ])
+})
+
+test('t27 a refused wake is toasted and logged, with no error and no prompt box change (entry 22)', async ($, on) => {
+  const h = host(on, { wake: { drop: 'a Stop stands' } })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await toCompaction($, h)
+  await h.clock.settle()
+  expect(h.plain().slice(-3)).toEqual(['submit:wake', WAKE_NOT_SENT('a Stop stands'), 'log:auto-compact: wake not sent: a Stop stands'])
+  expect(one(h, { kind: 'send', what: 'wake', result: 'refused' }).why).toBe('"a Stop stands"')
+  expect(h.fills).toEqual([])
+  expect(h.trace.filter(x => x.startsWith('log:auto-compact error'))).toEqual([])
+  expect(lines(h, { ev: 'handler.error' })).toEqual([])
+  expect(lines(h, { ev: 'ask.dropped' })).toEqual([]) // not an ask's drop: the reducer is not told
+})
+
+test('t27 a failed wake is toasted, then the error path runs (entry 22)', async ($, on) => {
+  const h = host(on, { wake: new Error('submit failed') })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await toCompaction($, h)
+  await h.clock.settle()
+  const t = h.plain()
+  // The kit skips a throwing hook and reports its own error, so only the shape of the texts is checked (as t18).
+  const toast = t.findIndex(x => x.startsWith('toast:Auto-compact: wake not sent: ') && x.endsWith('. A message that arrived during the handoff may still need handling.'))
+  expect(toast).toBeGreaterThan(t.indexOf('submit:wake'))
+  const err = t.findIndex(x => x.startsWith('log:auto-compact error: '))
+  expect(err).toBeGreaterThan(toast)
+  expect(t.findIndex(x => x.startsWith('toast:Auto-compact error: '))).toBeGreaterThan(err)
+  expect(h.fills).toEqual([])
+})
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`t28 session.end ${reason} discards a pending wake (entry 22)`, async ($, on) => {
+    const h = host(on)
+    await toAskTurn($, h)
+    await delivered($, 'job done')
+    await $.session.end({ reason, sessionId: 's1', resume: { id: 's1' } })
+    await $.turn.complete(end(READY, 'ask1'))
+    await h.clock.advance(10_000)
+    expect(h.trace).not.toContain('submit:wake')
+  })
+}
+
+test('t28 Claude Code Desktop: the wake follows a compaction through /compact (entry 21, 22)', async ($, on) => {
+  const h = host(on, { surfaces: ['desktop'], engine: $ })
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await toCompaction($, h)
+  await h.clock.settle()
+  expect(h.trace).toContain('command:compact')
+  expect(h.plain().filter(x => x !== 'surfaces').slice(-2)).toEqual(['toast:Auto-compacted 250000 -> 20000', 'submit:wake'])
 })
