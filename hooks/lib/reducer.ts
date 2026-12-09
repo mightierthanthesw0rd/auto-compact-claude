@@ -26,7 +26,6 @@ export type State = {
   fallbackCheck: boolean        // the file check out now is the forced fallback's: a failure ends the run (entry 18)
   runHandoffPath: string | null // the last valid handoff path a HANDOFF-READY named in this run, checked or not (entry 18)
   wake: boolean                 // a message not held was delivered into the ask turn and so went unhandled; one wake follows (entry 22)
-  wakeAfterStop: boolean        // the ask turn ended aborted (the user pressed Stop) with a wake due: the next main turn end releases it (entry 22)
 }
 export type Event =
   | { type: 'turn.complete'; nowMs: number; isMainAgent: boolean; reason: 'answer' | 'aborted' | 'refusal' | 'error'; tokens?: number; answer: string }
@@ -91,7 +90,6 @@ export function initialState(): State {
     fallbackCheck: false,
     runHandoffPath: null,
     wake: false,
-    wakeAfterStop: false,
   }
 }
 
@@ -166,10 +164,8 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 //      token gate.
 // Decision 35: a main-agent turn end while askTurnId is set is the ask turn's end (any reason). It
 // clears askTurnId, and releases the held prompts unless the run is now COMPACTING (they are then
-// released when that run ends, through settle). The wake, if due, goes out with them (entry 22), except
-// after an ask turn that ended `aborted`, whatever the phase: the user pressed Stop and is there, so the wake
-// waits (`wakeAfterStop`) for the end of their next main turn that is not itself aborted, or for the run's
-// end (settle) if that comes first; `release` clears both flags, so it goes out once.
+// released when that run ends, through settle). The wake, if due, goes out with them (entry 22), whatever
+// the ask turn's ending: an answer, `error`, `refusal`, or `aborted` (a Stop or another cancellation) alike.
 // `failures` (R12) is reset to 0 only on evidence that the cycle works: a parsed HANDOFF-READY or
 // NOT-NOW marker on a handled turn end, in any phase except PAUSED. A plain turn end, or one with
 // MEMORY-WRITTEN lines alone, keeps the count, so three failed asks in a row pause (spec 8).
@@ -181,19 +177,9 @@ function onTurnComplete(
   e: Extract<Event, { type: 'turn.complete' }>,
   cfg: Config,
 ): Result {
-  if (!e.isMainAgent) return onTurnEnd(state, e, cfg)
-  if (state.askTurnId === null) {
-    const r = onTurnEnd(state, e, cfg)
-    // The first main turn end after a Stop over the ask turn that is not itself aborted (entry 22): release the
-    // wake, unless the run ended in this turn end and released it already. If this turn end leaves the run
-    // COMPACTING, the flag stays set and the run's end (settle) sends it.
-    const now = r.state.wakeAfterStop && e.reason !== 'aborted'
-    return now ? release({ state: { ...r.state, wakeAfterStop: false }, effects: r.effects }) : r
-  }
+  if (!e.isMainAgent || state.askTurnId === null) return onTurnEnd(state, e, cfg)
   const r = onTurnEnd({ ...state, askTurnId: null }, e, cfg)
-  if (r.state.phase === 'COMPACTING') return r
-  if (e.reason === 'aborted') return release({ state: { ...r.state, wakeAfterStop: r.state.wake }, effects: r.effects })
-  return release(r)
+  return r.state.phase === 'COMPACTING' ? r : release(r)
 }
 
 function onTurnEnd(
@@ -381,7 +367,7 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
     backoff: phase === 'BACKOFF' ? { sinceMs: opts.nowMs ?? 0, turns: 0 } : null,
   }
   if (opts.compacted) next.guard = { baseline: null }
-  return release({ state: next, effects: [...lead, ...(opts.effects ?? [])] }, true)
+  return release({ state: next, effects: [...lead, ...(opts.effects ?? [])] })
 }
 
 // Decision 35: the held prompts, if any, go out as one message (blank line between, in order) after
@@ -390,19 +376,17 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
 // the ask turn is over (a later delivery into it would need a second wake), the run is not compacting (a turn
 // would block the compact call; the run's end releases it), and the result sends no ask (the forced re-ask starts
 // a turn itself; a delivery into that second ask turn shares the one flag, so one wake covers both). After the
-// replay, so the user's own words come first and the wake's turn sees them. While a Stop holds the wake
-// (`wakeAfterStop`) only the run's end (settle passes `wakeOk` true) or the next turn end (onTurnComplete,
-// which clears the hold first) sends it; any other release (a resume) keeps it.
-function release(r: Result, wakeOk = !r.state.wakeAfterStop): Result {
+// replay, so the user's own words come first and the wake's turn sees them.
+function release(r: Result): Result {
   let { state, effects } = r
   if (state.held.length > 0) {
     effects = [...effects, { type: 'submitUser', text: state.held.join('\n\n') }]
     state = { ...state, held: [] }
   }
-  const due = wakeOk && state.wake && state.askTurnId === null && state.phase !== 'COMPACTING' && !effects.some(x => x.type === 'submitAsk')
+  const due = state.wake && state.askTurnId === null && state.phase !== 'COMPACTING' && !effects.some(x => x.type === 'submitAsk')
   if (due) {
     effects = [...effects, { type: 'submitWake' }]
-    state = { ...state, wake: false, wakeAfterStop: false }
+    state = { ...state, wake: false }
   }
   return state === r.state ? r : { state, effects }
 }
@@ -719,7 +703,7 @@ function onReset(state: State): Result {
     type: 'toast',
     text: `Held message discarded (session changed): ${first60(text)}`,
   }))
-  const cleared: State = { ...state, askTurnId: null, held: [], dropNoticed: false, wake: false, wakeAfterStop: false }
+  const cleared: State = { ...state, askTurnId: null, held: [], dropNoticed: false, wake: false }
   if (state.phase === 'PAUSED' && !state.returnToPaused) return { state: cleared, effects: discard }
   const settled = settle(cleared, 'WATCH', { clearUi: true })
   const effects: Effect[] = [...settled.effects]
