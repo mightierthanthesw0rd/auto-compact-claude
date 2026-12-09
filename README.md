@@ -4,7 +4,7 @@
 
 A Claude Code plugin. It watches the size of the context. When the context passes a threshold, it asks Claude to write a handoff file, compacts the session, and points the new session at the handoff. After compaction Claude carries on only with work you already gave it the go-ahead for; anything else waits for you.
 
-If a message arrives while Claude writes the handoff (a background task's notice, a subagent's report), that turn does no other work, so the message goes unhandled there. The plugin then sends one wake message so Claude handles it: when the handoff run ends, or, for a normal (not forced) handoff, as soon as the handoff turn is over if the run would otherwise wait with nothing to start a turn. If you stopped the handoff turn yourself, the wake waits for the run to end. The wake comes from the plugin, not from you, and is not a go-ahead.
+If a message arrives while Claude writes the handoff (a background task's notice, a subagent's report), that turn does no other work, so the message goes unhandled there. The plugin then sends one wake message so Claude handles it: when the handoff run ends, or as soon as the handoff turn is over if the run would otherwise wait with nothing to start a turn. If you stopped the handoff turn yourself, the wake waits until your next turn ends. The wake comes from the plugin, not from you, and is not a go-ahead.
 
 ## Install
 

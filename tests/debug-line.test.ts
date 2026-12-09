@@ -24,7 +24,7 @@ test('turn.complete example from item 11', () => {
   const after = st({ phase: 'COMPACTING', mode: 'normal', compact: 'verifying', tokensAtAsk: 41250, held: ['m'] })
   const out = formatEventLine('7f3a', before, turn(reply, { tokens: 43800 }), after, [{ type: 'verifyHandoff', path: PATH }])
   expect(out).toBe('dbg id=7f3a ev=turn.complete ph=ASKING>COMPACTING mode=normal step=verifying ' +
-    'ask=0 nomark=0 fail=0 rej=0 cfail=0 guard=- backoff=- good=0 rtp=0 asked=0 held=1 wake=0 ' +
+    'ask=0 nomark=0 fail=0 rej=0 cfail=0 guard=- backoff=- good=0 rtp=0 asked=0 held=1 wake=0 wakestop=0 ' +
     'notices=0 focus=0 dropnoted=0 tokask=41250 tok=43800 ' +
     'reason=answer main=1 len=118 markers=ready pathok=1 near=0 fx=verifyHandoff')
 })
@@ -62,7 +62,7 @@ test('state fields', () => {
     [{ type: 'cancelTimers' }, { type: 'toast', text: 'secret' }])
   expect(out).toContain('mode=forced step=idle ask=1')
   expect(out).toContain('guard=unset backoff=2 good=1 rtp=1')
-  expect(out).toContain(' held=0 wake=1 notices=1')   // the wake after a run (docs/deviations.md entry 22)
+  expect(out).toContain(' held=0 wake=1 wakestop=0 notices=1')   // the wake after a run (docs/deviations.md entry 22)
   expect(out).toContain('notices=1 focus=1 dropnoted=1 tokask=- tok=5 fx=cancelTimers,toast')
   expect(out).not.toContain('secret')
 })
