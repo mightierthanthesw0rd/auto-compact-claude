@@ -12,6 +12,13 @@ export const bannerCountdown = (seconds: number): string =>
 // many tokens. Equal to LOOP_GUARD_TOKENS today, but a different setting.
 export const PAUSED_TOAST_STEP_TOKENS = 50_000
 
+// The band line while paused (entry 23). `cause` names an automatic pause; null for the user's own.
+// It does not start with `***`, so it never reads as the countdown or compacting banner.
+export const bannerPaused = (cause: string | null): string =>
+  cause === null
+    ? 'Auto-compact is paused. Run /auto-compact:pause to resume.'
+    : `Auto-compact is paused (${cause}). Run /auto-compact:pause to resume.`
+
 // The reminder toast while paused (entry 23), for a reading of `tokens` that reached `step`: the soft threshold,
 // the hard threshold, or a step past hard. Numbers are raw, as in `Auto-compacted 212345 -> 18000`.
 export const pausedReminder = (tokens: number, step: number, soft: number, hard: number): string => {

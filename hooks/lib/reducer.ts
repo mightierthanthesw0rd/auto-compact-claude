@@ -1,4 +1,4 @@
-import { ASK_TAG, BANNER_COMPACTING, COMPACT_DELAY_MS, LOOP_GUARD_TOKENS, PAUSED_TOAST_STEP_TOKENS, bannerCountdown, pausedReminder } from './constants'
+import { ASK_TAG, BANNER_COMPACTING, COMPACT_DELAY_MS, LOOP_GUARD_TOKENS, PAUSED_TOAST_STEP_TOKENS, bannerCountdown, bannerPaused, pausedReminder } from './constants'
 import { isHandoffPath, parseMarkers } from './markers'
 
 export type Mode = 'normal' | 'forced'
@@ -31,6 +31,7 @@ export type State = {
   wakeSeq: number               // the id of the last wake sent; never reset, so a late refusal names a wake that is still current or not (entry 22)
   wakeOut: boolean              // wake `wakeSeq` awaits the host's answer: cleared by its answer or a reset, so a late refusal is ignored (entry 22)
   pausedToastStep: number       // the highest reminder step toasted in this pause, 0 for none; re-armed below soft, by resume and reset (entry 23)
+  pauseCause: string | null     // what an automatic pause was for, shown in the band line; null for the user's pause (entry 23)
 }
 export type Event =
   | { type: 'turn.complete'; nowMs: number; isMainAgent: boolean; reason: 'answer' | 'aborted' | 'refusal' | 'error'; tokens?: number; answer: string }
@@ -102,7 +103,16 @@ export function initialState(): State {
     wakeSeq: 0,
     wakeOut: false,
     pausedToastStep: 0,
+    pauseCause: null,
   }
+}
+
+// The band line while paused (docs/deviations.md entry 23), or null for none. Shown in phase PAUSED only: during
+// a /now run from PAUSED the compacting banner is up, and /auto-compact:pause would only reply. The adapter draws
+// it from the machine's state, not from `$.state` (which the host clears on /clear while the pause lives on), and
+// redraws the band whenever it changes, so no effect is needed.
+export function pausedLine(state: State): string | null {
+  return state.phase === 'PAUSED' ? bannerPaused(state.pauseCause) : null
 }
 
 // Positive finite numbers are kept (non-integers as given); anything else
@@ -502,7 +512,7 @@ function fallbackFailed(state: State, why: string, nowMs: number): Result {
   const compactFailures = Math.min(state.compactFailures + 1, 3)
   const counted: State = { ...state, compactFailures }
   if (compactFailures >= 3) {
-    return settle(counted, 'PAUSED', {
+    return settle({ ...counted, pauseCause: 'the forced handoff failed in 3 runs in a row' }, 'PAUSED', {
       clearUi: true,
       effects: [{
         type: 'toast',
@@ -663,7 +673,7 @@ function onCompactResult(state: State, e: Extract<Event, { type: 'compact.result
       const compactFailures = Math.min(state.compactFailures + 1, 3)
       if (compactFailures >= 3) {
         // Still a handler failure, so `failures` counts it too; resume resets compactFailures.
-        return settle({ ...state, rejections, compactFailures, failures: state.failures + 1 }, 'PAUSED', {
+        return settle({ ...state, rejections, compactFailures, failures: state.failures + 1, pauseCause: 'compaction failed in 3 runs in a row' }, 'PAUSED', {
           clearUi: true,
           effects: [{ type: 'toast', text: `Auto-compact paused: compaction failed in 3 runs in a row: ${message}` }],
         })
@@ -722,7 +732,7 @@ function onNow(state: State, e: Extract<Event, { type: 'command.now' }>): Result
 
 // /auto-compact:pause toggles PAUSED (spec 6.7). During a run started from PAUSED it only replies
 // (held prompts stay held: that run may still compact). Pause and resume release them (decision 35).
-// Resume re-arms the paused reminders (entry 23).
+// Resume re-arms the paused reminders and clears the cause; the user's pause has none (entry 23).
 function onPause(state: State): Result {
   if (state.returnToPaused) {
     return {
@@ -733,19 +743,21 @@ function onPause(state: State): Result {
   if (state.phase === 'PAUSED') {
     // Resuming is a fresh start, so the consecutive-failure counts start again.
     return release({
-      state: { ...state, phase: 'WATCH', failures: 0, compactFailures: 0, pausedToastStep: 0 },
+      state: { ...state, phase: 'WATCH', failures: 0, compactFailures: 0, pausedToastStep: 0, pauseCause: null },
       effects: [{ type: 'reply', text: 'Auto-compact resumed' }],
     })
   }
-  return settle(state, 'PAUSED', { clearUi: true, effects: [{ type: 'reply', text: 'Auto-compact paused' }] })
+  return settle({ ...state, pauseCause: null }, 'PAUSED', { clearUi: true, effects: [{ type: 'reply', text: 'Auto-compact paused' }] })
 }
 
 // Spec 8: toast, back to WATCH; the third consecutive failure pauses. A paused mod stays paused.
+// The pause names the errors as its cause (entry 23), unless the mod was already PAUSED: that pause keeps its own.
 function onHandlerError(state: State, e: Extract<Event, { type: 'handler.error' }>): Result {
   const failures = state.failures + 1
   const counted: State = { ...state, failures }
   if (failures >= 3) {
-    return settle(counted, 'PAUSED', {
+    const pauseCause = state.phase === 'PAUSED' ? state.pauseCause : `after ${failures} errors in a row`
+    return settle({ ...counted, pauseCause }, 'PAUSED', {
       clearUi: true,
       effects: [{ type: 'toast', text: `Auto-compact paused after ${failures} consecutive errors: ${e.message}` }],
     })
@@ -761,7 +773,7 @@ function onHandlerError(state: State, e: Extract<Event, { type: 'handler.error' 
 // Held prompts belong to the session that ended: they are discarded, one toast each (decision 35). So is a
 // pending wake, silently (entry 22): what it followed up belonged to that session too. `wakeSeq` is kept and
 // `wakeOut` cleared, so a refusal of a wake sent before the reset is ignored and a later wake gets a new id.
-// The paused reminders are re-armed (entry 23).
+// The paused reminders are re-armed; a reset that stays or settles PAUSED keeps the pause's cause (entry 23).
 function onReset(state: State): Result {
   const discard: Effect[] = state.held.map(text => ({
     type: 'toast',
@@ -772,7 +784,8 @@ function onReset(state: State): Result {
   const settled = settle(cleared, 'WATCH', { clearUi: true })
   const effects: Effect[] = [...settled.effects]
   if (state.memoryNotices.length > 0) effects.push({ type: 'memoryBand', notices: [] })
-  return { state: { ...initialState(), phase: settled.state.phase, wakeSeq: state.wakeSeq }, effects: [...effects, ...discard] }
+  const pauseCause = settled.state.phase === 'PAUSED' ? state.pauseCause : null
+  return { state: { ...initialState(), phase: settled.state.phase, wakeSeq: state.wakeSeq, pauseCause }, effects: [...effects, ...discard] }
 }
 
 // Entry 22: the host refused wake `e.id` (after a person's Stop it refuses input until they send some). Only the

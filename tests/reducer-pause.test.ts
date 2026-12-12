@@ -1,11 +1,12 @@
 import { test, expect } from 'claude-code/testing'
-import { reduce, initialState } from '../hooks/lib/reducer'
+import { reduce, initialState, pausedLine } from '../hooks/lib/reducer'
 import type { Event, State } from '../hooks/lib/reducer'
 import { CFG, end, at, kinds } from './helpers'
 
 // Showing the pause (docs/deviations.md entry 23): while PAUSED, a main-agent answer's token count
 // toasts a reminder at the soft threshold, at the hard threshold and at every 50k step past hard,
-// once per step. CFG has soft 150000 and hard 300000.
+// once per step; and the band shows a line, worked out from the state by pausedLine, that names the
+// cause of an automatic pause. CFG has soft 150000 and hard 300000.
 const P = '/private/tmp/x/auto-compact/handoff.md'
 const READY = `HANDOFF-READY: ${P} (12 lines)`
 const PAUSE: Event = { type: 'command.pause' }
@@ -16,6 +17,18 @@ const SOFT = (t: number) => toast(`Auto-compact is paused, and the context (${t}
 const HARD = (t: number) => toast(`Auto-compact is paused, and the context (${t} tokens) is past the hard threshold (300000).${RESUME_TAIL}`)
 const OVER = (t: number, step: number) =>
   toast(`Auto-compact is paused, and the context (${t} tokens) is past ${step}, ${step - 300000} over the hard threshold (300000).${RESUME_TAIL}`)
+const LINE = (cause?: string) =>
+  cause === undefined ? 'Auto-compact is paused. Run /auto-compact:pause to resume.' : `Auto-compact is paused (${cause}). Run /auto-compact:pause to resume.`
+const ERRORS = 'after 3 errors in a row'
+const COMPACTION = 'compaction failed in 3 runs in a row'
+const FORCED = 'the forced handoff failed in 3 runs in a row'
+const err = (message = 'boom'): Event => ({ type: 'handler.error', message })
+const rejected: Event = { type: 'compact.result', nowMs: 10000, result: { rejected: true, message: 'turn running' } }
+const scheduled = (over: Partial<State> = {}) =>
+  at('COMPACTING', { mode: 'normal', compact: 'scheduled', tokensAtAsk: 200000, lastGoodHandoff: P, rejections: 2, ...over })
+// The second forced attempt with one marker-less turn end already: the next one ends the run with no known handoff.
+const forced2 = (over: Partial<State> = {}) =>
+  at('ASKING', { mode: 'forced', tokensAtAsk: 320000, askAttempts: 2, noMarkerTurns: 1, runStartMs: 1000, ...over })
 const paused = (step = 0, over: Partial<State> = {}) => at('PAUSED', { pausedToastStep: step, ...over })
 
 // Runs the turn ends in order from `s`; returns each one's effects and the last state.
@@ -118,4 +131,77 @@ test('soft equal to hard: the first step is the hard one (entry 23)', () => {
 })
 test('initialState: no reminder given yet (entry 23)', () => {
   expect(initialState().pausedToastStep).toBe(0)
+})
+
+// ---------- The band line (pausedLine) ----------
+test('no line while not paused (entry 23)', () => {
+  expect(pausedLine(initialState())).toBeNull()
+  for (const phase of ['WATCH', 'COUNTDOWN', 'ASKING', 'COMPACTING', 'BACKOFF'] as const) expect(pausedLine(at(phase))).toBeNull()
+  expect(initialState().pauseCause).toBeNull()
+})
+test('the user\'s pause shows the plain line; resume removes it (entry 23)', () => {
+  const p = reduce(initialState(), PAUSE, CFG)
+  expect(p.state).toMatchObject({ phase: 'PAUSED', pauseCause: null })
+  expect(pausedLine(p.state)).toBe(LINE())
+  expect(kinds(p.effects)).toEqual(['cancelTimers', 'banner', 'reply'])   // no new effect: the adapter redraws from the state
+  const r = reduce(p.state, PAUSE, CFG)
+  expect(pausedLine(r.state)).toBeNull()
+})
+test('resume clears an automatic pause\'s cause; a later pause by the user is plain (entry 23)', () => {
+  const r = reduce(at('PAUSED', { pauseCause: ERRORS, failures: 3 }), PAUSE, CFG)
+  expect(r.state).toMatchObject({ phase: 'WATCH', pauseCause: null })
+  expect(pausedLine(reduce(r.state, PAUSE, CFG).state)).toBe(LINE())
+})
+test('three handler errors: the line names them (entry 23)', () => {
+  const r = reduce(at('WATCH', { failures: 2 }), err(), CFG)
+  expect(r.state).toMatchObject({ phase: 'PAUSED', pauseCause: ERRORS })
+  expect(pausedLine(r.state)).toBe(LINE(ERRORS))
+})
+test('a handler error while already PAUSED keeps the cause, the user\'s pause included (entry 23)', () => {
+  for (const cause of [null, COMPACTION]) {
+    const r = reduce(at('PAUSED', { failures: 5, pauseCause: cause }), err(), CFG)
+    expect(r.state).toMatchObject({ phase: 'PAUSED', pauseCause: cause })
+  }
+})
+test('three failed compactions: the line names them (entry 23)', () => {
+  const r = reduce(scheduled({ compactFailures: 2 }), rejected, CFG)
+  expect(r.state).toMatchObject({ phase: 'PAUSED', pauseCause: COMPACTION })
+  expect(pausedLine(r.state)).toBe(LINE(COMPACTION))
+})
+test('a third rejection that is the third handler error: the line names the errors (entry 23)', () => {
+  const r = reduce(scheduled({ failures: 2 }), rejected, CFG)
+  expect(r.state).toMatchObject({ phase: 'PAUSED', pauseCause: ERRORS })
+})
+test('three failed forced runs: the line names them (entry 23)', () => {
+  const r = reduce(forced2({ compactFailures: 2 }), end(320_000), CFG)
+  expect(r.state).toMatchObject({ phase: 'PAUSED', pauseCause: FORCED })
+  expect(pausedLine(r.state)).toBe(LINE(FORCED))
+})
+test('an automatic pause at the end of a /now run from PAUSED replaces the cause (entry 23)', () => {
+  const forcedRun = reduce(forced2({ compactFailures: 2, returnToPaused: true, pauseCause: null }), end(320_000), CFG)
+  expect(forcedRun.state).toMatchObject({ phase: 'PAUSED', pauseCause: FORCED })
+  const compactRun = reduce(scheduled({ compactFailures: 2, returnToPaused: true, pauseCause: ERRORS }), rejected, CFG)
+  expect(compactRun.state).toMatchObject({ phase: 'PAUSED', pauseCause: COMPACTION })
+})
+test('no line during a /now run from PAUSED; it comes back, with its cause, when the run ends (entry 23)', () => {
+  let s = reduce(at('PAUSED', { pauseCause: ERRORS }), { type: 'command.now', nowMs: 1000, tokens: 200_000 }, CFG).state
+  expect(s).toMatchObject({ phase: 'ASKING', returnToPaused: true })
+  expect(pausedLine(s)).toBeNull()
+  s = reduce(s, end(200_000, { answer: READY }), CFG).state
+  s = reduce(s, { type: 'handoff.check', path: P, ok: true, nowMs: 2000, mtimeMs: 1500 }, CFG).state
+  expect(pausedLine(s)).toBeNull()
+  s = reduce(s, { type: 'compact.result', nowMs: 3000, result: { tokensBefore: 200000, tokensAfter: 20000 } }, CFG).state
+  expect(pausedLine(s)).toBe(LINE(ERRORS))
+})
+test('pause during a /now run from PAUSED only replies: the cause is unchanged (entry 23)', () => {
+  const s = forced2({ returnToPaused: true, pauseCause: COMPACTION })
+  expect(reduce(s, PAUSE, CFG).state).toEqual(s)
+})
+test('reset keeps the line: in PAUSED, and for a /now run from PAUSED (entry 23)', () => {
+  expect(pausedLine(reduce(at('PAUSED', { pauseCause: FORCED }), RESET, CFG).state)).toBe(LINE(FORCED))
+  expect(pausedLine(reduce(forced2({ returnToPaused: true, pauseCause: FORCED }), RESET, CFG).state)).toBe(LINE(FORCED))
+})
+test('reset outside PAUSED leaves no cause (entry 23)', () => {
+  const r = reduce(forced2({ pauseCause: FORCED }), RESET, CFG)
+  expect(r.state).toMatchObject({ phase: 'WATCH', pauseCause: null })
 })
