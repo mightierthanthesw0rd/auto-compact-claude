@@ -88,7 +88,13 @@ async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void
   const r = reduce(current, event, cfg)
   current = r.state
   debug($, () => formatEventLine(loadId, before, event, r.state, r.effects))
-  if (pausedLine(before) !== pausedLine(r.state)) $.ui.invalidate('ui.render')
+  if (pausedLine(before) !== pausedLine(r.state)) {
+    try {
+      $.ui.invalidate('ui.render')
+    } catch {
+      // A redraw is not essential: it must not skip this event's effects (a replay, a wake), as in debug().
+    }
+  }
   seen?.(r.effects)
   await runEach(r.effects, effect => runEffect($, effect), keptAfterError)
   return r.effects

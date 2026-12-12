@@ -10,6 +10,7 @@ set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEST=${1:-/private/tmp/auto-compact-e2e-auto}
 OUT=${2:-$DEST-out}
+PROJ="$HOME/.claude/projects/$(echo "$DEST" | sed 's#[/.]#-#g')"   # the run's transcripts
 NODE=${NODE:-node}
 LOG=$DEST/debug.log
 T="tmux -L ac-e2e"
@@ -38,13 +39,13 @@ view() {
 
 # Part 5: find the three files and run the checker
 grade() {
-  local proj handoff transcript sid rc
-  proj="$HOME/.claude/projects/$(echo "$DEST" | sed 's#[/.]#-#g')"
+  local handoff transcript rc
   handoff=$(grep -o 'kind=stat path="[^"]*"' "$LOG" 2>/dev/null | tail -1 | sed 's/^kind=stat path="//; s/"$//')
-  # The /clear in step 16c starts a new transcript, so the run's own is the one named by the session folder in the
-  # handoff path; the newest is the fallback.
-  sid=$(echo "$handoff" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | tail -1)
-  if [ -n "$sid" ] && [ -f "$proj/$sid.jsonl" ]; then transcript="$proj/$sid.jsonl"; else transcript=$(ls -t "$proj"/*.jsonl 2>/dev/null | head -1); fi
+  # The /clear in step 16c starts a new, nearly empty transcript, so step 16c saves the run's own (the newest just
+  # before the /clear) to transcript.txt. The handoff path does not name the session, so it cannot be used.
+  # The newest is the fallback, for a run that stopped before step 16c.
+  transcript=$(cat "$OUT/transcript.txt" 2>/dev/null)
+  [ -n "$transcript" ] && [ -f "$transcript" ] || transcript=$(ls -t "$PROJ"/*.jsonl 2>/dev/null | head -1)
   step "grade: transcript=${transcript:-none} handoff=${handoff:-none}"
   [ -n "$transcript" ] && [ -n "$handoff" ] || { step "grade: missing files"; return 1; }
   "$NODE" "$REPO/tests/e2e/check.mjs" "$LOG" "$handoff" "$transcript" | tee "$OUT/check.txt"
@@ -73,7 +74,7 @@ ask_and_wait() { # one Part 3 question; waits for the next turn.complete
 }
 
 $T kill-server 2>/dev/null
-rm -f "$LOG" "$OUT"/snap-*.txt "$OUT"/tick-*.txt "$OUT/steps.txt" "$OUT/check.txt"
+rm -f "$LOG" "$OUT"/snap-*.txt "$OUT"/tick-*.txt "$OUT/steps.txt" "$OUT/check.txt" "$OUT/transcript.txt"
 step "fixtures"; bash "$REPO/tests/e2e/make-fixtures.sh" "$DEST" haiku > "$OUT/fixtures.txt" 2>&1 || { step "fixtures failed"; exit 1; }
 CMD=$(tail -1 "$OUT/fixtures.txt")
 step "launch: $CMD"
@@ -130,6 +131,8 @@ sleep 2; snap paused
 step "step 16b: one answer while paused (one reminder toast)"
 ask_and_wait 'Read doc-02.md and reply with only its first line.' reminded
 step "step 16c: /clear (the pause and its line stay)"
+ls -t "$PROJ"/*.jsonl 2>/dev/null | head -1 > "$OUT/transcript.txt"   # the run's own; /clear starts a newer one
+step "transcript before /clear: $(cat "$OUT/transcript.txt")"
 type_line "/clear"
 wait_for 'ev=reset' 1 30 || step "no reset"
 sleep 2; snap cleared

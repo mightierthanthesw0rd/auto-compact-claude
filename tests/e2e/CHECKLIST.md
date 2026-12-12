@@ -134,10 +134,10 @@ In terminal B:
     grep -o 'kind=stat path="[^"]*"' /private/tmp/auto-compact-e2e/debug.log | tail -1
     ```
 
-20. Transcript: the one named by the session folder in the handoff path (the long id just before `/scratchpad/`). The `/clear` in step 16c started a newer, nearly empty transcript, so do not take the newest one:
+20. Transcript: the newest one that holds a compaction. The `/clear` in step 16c started a newer, nearly empty transcript, so do not take the newest one. The handoff path does not name the session either. This lists the newest transcript with a compaction first; check that its time is this run's, not an earlier run's:
 
     ```
-    ls ~/.claude/projects/-private-tmp-auto-compact-e2e/<session id>.jsonl
+    ls -lt $(grep -l compact_boundary ~/.claude/projects/-private-tmp-auto-compact-e2e/*.jsonl) | head -1
     ```
 
 21. Run the checker, replacing the two angle-bracket parts. If `node` is not found, use `/Users/apenn/.local/nodejs/bin/node`:
