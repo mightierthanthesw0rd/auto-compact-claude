@@ -17,15 +17,40 @@ S=e2e
 mkdir -p "$OUT"
 step() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$OUT/steps.txt"; }
 
+PAUSED_LINE='Auto-compact is paused. Run /auto-compact:pause to resume.'
+REMINDER='Auto-compact is paused, and the context'
+
+# Steps 16 to 16d (docs/deviations.md entry 23): the band line, as the pane snapshots show it. Appends PASS or FAIL lines to
+# check.txt; the reminder toast itself is graded from the debug log by check.mjs (condition 10).
+view() {
+  local bad=0
+  shown() { grep -qF "$PAUSED_LINE" "$OUT/snap-$1.txt" 2>/dev/null; }
+  if shown paused; then echo "PASS 16a paused line shown"; else echo "FAIL 16a paused line shown: not in snap-paused.txt"; bad=1; fi
+  if shown cleared; then echo "PASS 16c paused line kept after /clear"; else echo "FAIL 16c paused line kept after /clear: not in snap-cleared.txt"; bad=1; fi
+  if [ -f "$OUT/snap-resumed.txt" ] && ! shown resumed; then echo "PASS 16d paused line gone after resume"
+  else echo "FAIL 16d paused line gone after resume: still in (or no) snap-resumed.txt"; bad=1; fi
+  # Toasts are transient: report whether any per-second snapshot caught the reminder, without grading it.
+  local tick; tick=$(grep -lF "$REMINDER" "$OUT"/tick-*.txt 2>/dev/null | head -1)
+  [ -n "$tick" ] && tick=$(basename "$tick")
+  echo "info 16b reminder toast in a tick snapshot: ${tick:-none}"
+  return $bad
+}
+
 # Part 5: find the three files and run the checker
 grade() {
-  local proj handoff transcript
+  local proj handoff transcript sid rc
   proj="$HOME/.claude/projects/$(echo "$DEST" | sed 's#[/.]#-#g')"
-  transcript=$(ls -t "$proj"/*.jsonl 2>/dev/null | head -1)
   handoff=$(grep -o 'kind=stat path="[^"]*"' "$LOG" 2>/dev/null | tail -1 | sed 's/^kind=stat path="//; s/"$//')
+  # The /clear in step 16c starts a new transcript, so the run's own is the one named by the session folder in the
+  # handoff path; the newest is the fallback.
+  sid=$(echo "$handoff" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | tail -1)
+  if [ -n "$sid" ] && [ -f "$proj/$sid.jsonl" ]; then transcript="$proj/$sid.jsonl"; else transcript=$(ls -t "$proj"/*.jsonl 2>/dev/null | head -1); fi
   step "grade: transcript=${transcript:-none} handoff=${handoff:-none}"
   [ -n "$transcript" ] && [ -n "$handoff" ] || { step "grade: missing files"; return 1; }
   "$NODE" "$REPO/tests/e2e/check.mjs" "$LOG" "$handoff" "$transcript" | tee "$OUT/check.txt"
+  rc=${PIPESTATUS[0]}
+  { echo; view; } | tee -a "$OUT/check.txt"
+  [ "${PIPESTATUS[0]}" = 0 ] && [ "$rc" = 0 ]
 }
 if [ "${GRADE_ONLY:-}" = 1 ]; then grade; exit $?; fi
 command -v tmux >/dev/null || { echo "tmux not found (brew install tmux)"; exit 1; }
@@ -102,6 +127,16 @@ step "step 16: pause"
 type_line "/auto-compact:pause"
 wait_for 'ev=command.pause' 1 30 || step "no pause"
 sleep 2; snap paused
+step "step 16b: one answer while paused (one reminder toast)"
+ask_and_wait 'Read doc-02.md and reply with only its first line.' reminded
+step "step 16c: /clear (the pause and its line stay)"
+type_line "/clear"
+wait_for 'ev=reset' 1 30 || step "no reset"
+sleep 2; snap cleared
+step "step 16d: resume (the line goes)"
+type_line "/auto-compact:pause"
+wait_for 'ev=command.pause' 2 30 || step "no resume"
+sleep 2; snap resumed
 step "step 17: exit"
 type_line "/exit"
 for i in $(seq 1 20); do $T has-session -t $S 2>/dev/null || break; sleep 1; done

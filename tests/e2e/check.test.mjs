@@ -9,7 +9,7 @@ const status = (o, n) => o.res.find((r) => r.n === n).status
 
 const ok = check(dbg, hand, tr)
 assert.equal(ok.id, '7f3a', 'picks the first load id with an ask, not the decoy block')
-assert.deepEqual(ok.res.map((r) => r.status), Array(9).fill('PASS'))
+assert.deepEqual(ok.res.map((r) => r.status), Array(10).fill('PASS'))
 assert.equal(exitCode(ok), 0)
 
 // An earlier run in the same debug file must not win over the run the transcript belongs to.
@@ -26,5 +26,17 @@ assert.equal(status(check(dbg, hand + '\nE2E-HOLD-TEST reply with the one word r
 const noHook = tr.split('\n').filter((l) => !l.includes('"attachment"')).join('\n')
 assert.equal(status(check(dbg, hand, noHook), 4), 'NOT-RECORDED')
 assert.equal(exitCode(check(dbg, hand, noHook)), 0, 'condition 4 does not gate the exit code')
+
+// 10: one reminder while paused, the /clear kept the pause, then the resume.
+const reminder = (l) => /id=7f3a ev=turn\.complete ph=PAUSED>PAUSED .*fx=toast/.test(l)
+const noReminder = dbg.split('\n').filter((l) => !reminder(l)).join('\n')
+assert.equal(status(check(noReminder, hand, tr), 10), 'FAIL', 'no reminder')
+const twice = dbg.split('\n').flatMap((l) => (reminder(l) ? [l, l] : [l])).join('\n')
+assert.equal(status(check(twice, hand, tr), 10), 'FAIL', 'two reminders')
+const noReset = dbg.split('\n').filter((l) => !/id=7f3a ev=reset /.test(l)).join('\n')
+assert.equal(status(check(noReset, hand, tr), 10), 'FAIL', 'no reset that kept the pause')
+const noResume = dbg.split('\n').filter((l) => !/id=7f3a ev=command\.pause ph=PAUSED>WATCH/.test(l)).join('\n')
+assert.equal(status(check(noResume, hand, tr), 10), 'FAIL', 'no resume')
+assert.equal(exitCode(check(noReminder, hand, tr)), 1)
 
 console.log('check.test.mjs: all passed')
