@@ -114,14 +114,14 @@ test('prompts outside the ask turn pass: WATCH, COUNTDOWN, ASKING before the ask
     expectPass(s, submit('hi', { turnId: 't1' }))
   }
 })
-test('pause during the ask turn: a prompt over that still-running turn is held, and its end releases it (ref 1.10, 1.6 step 0, 2.6.9 askTurnId survives)', () => {
+test('pause during the ask turn: a prompt over that still-running turn is held, and its end releases it after the paused reminder (ref 1.10, 1.6 step 0, 2.6.9 askTurnId survives; docs/deviations.md entry 23)', () => {
   const p = reduce(asking({ askTurnId: 'a1' }), PAUSE, CFG).state
   expect(p).toMatchObject({ phase: 'PAUSED', askTurnId: 'a1' })
   const h = reduce(p, overAsk('typed'), CFG)
   expectHeld(h, ['typed'], 'typed')
   const r = reduce(h.state, end(200000, { answer: READY }), CFG)
-  expect(r.state).toMatchObject({ phase: 'PAUSED', askTurnId: null, held: [] })
-  expect(r.effects).toEqual([USER('typed')])
+  expect(r.state).toMatchObject({ phase: 'PAUSED', askTurnId: null, held: [], pausedToastStep: 150000 })
+  expect(r.effects).toEqual([toast('Auto-compact is paused, and the context (200000 tokens) is past the soft threshold (150000). Run /auto-compact:pause to resume.'), USER('typed')])
 })
 
 // ---------- The ask turn's end (ref 1.6 step 0, 1.10 Release, R20) ----------
