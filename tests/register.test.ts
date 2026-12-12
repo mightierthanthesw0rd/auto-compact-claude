@@ -2,6 +2,7 @@ import { test, expect, mock } from 'claude-code/testing'
 import type { Engine, Mounted, MockClock } from 'claude-code/testing'
 import type { FsStat, On, PromptSubmitInput, RenderSurface, SessionCompactResult } from 'claude-code'
 import { buildWake, WAKE_TAG } from '../hooks/lib/ask'
+import { PLUGIN_VERSION } from '../hooks/lib/constants'
 
 // Adapter tests (design item 23) against the kit's stand-in host. Expected values come from
 // ref 2.5 (with 1.x and Appendix B for exact texts) for the original behavior, and from design
@@ -207,7 +208,7 @@ test('t01 load line (design items 10, 11; docs/deviations.md entry 16)', { optio
   expect(await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })).toEqual({ cwd: '/x' })
   expect(h.debug()).toHaveLength(1)
   // item 11: the version, the surface, and the five options after defaults are applied.
-  expect(h.debug()[0]).toMatch(/^dbg id=[0-9a-f]{4} load=1 v=0\.1\.0 surface=terminal soft=120000 hard=350000 turns=3 minutes=5 countdown=20$/)
+  expect(h.debug()[0]).toMatch(new RegExp(`^dbg id=[0-9a-f]{4} load=1 v=${PLUGIN_VERSION.replace(/\./g, '\\.')} surface=terminal soft=120000 hard=350000 turns=3 minutes=5 countdown=20$`))
   expect(h.plain()).toEqual([])
 })
 
