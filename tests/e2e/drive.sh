@@ -10,6 +10,7 @@ set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEST=${1:-/private/tmp/auto-compact-e2e-auto}
 OUT=${2:-$DEST-out}
+PROJ="$HOME/.claude/projects/$(echo "$DEST" | sed 's#[/.]#-#g')"   # the run's transcripts
 NODE=${NODE:-node}
 LOG=$DEST/debug.log
 T="tmux -L ac-e2e"
@@ -17,15 +18,40 @@ S=e2e
 mkdir -p "$OUT"
 step() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$OUT/steps.txt"; }
 
+PAUSED_LINE='Auto-compact is paused. Run /auto-compact:pause to resume.'
+REMINDER='Auto-compact is paused, and the context'
+
+# Steps 16 to 16d (docs/deviations.md entry 23): the band line, as the pane snapshots show it. Appends PASS or FAIL lines to
+# check.txt; the reminder toast itself is graded from the debug log by check.mjs (condition 10).
+view() {
+  local bad=0
+  shown() { grep -qF "$PAUSED_LINE" "$OUT/snap-$1.txt" 2>/dev/null; }
+  if shown paused; then echo "PASS 16a paused line shown"; else echo "FAIL 16a paused line shown: not in snap-paused.txt"; bad=1; fi
+  if shown cleared; then echo "PASS 16c paused line kept after /clear"; else echo "FAIL 16c paused line kept after /clear: not in snap-cleared.txt"; bad=1; fi
+  if [ -f "$OUT/snap-resumed.txt" ] && ! shown resumed; then echo "PASS 16d paused line gone after resume"
+  else echo "FAIL 16d paused line gone after resume: still in (or no) snap-resumed.txt"; bad=1; fi
+  # Toasts are transient: report whether any per-second snapshot caught the reminder, without grading it.
+  local tick; tick=$(grep -lF "$REMINDER" "$OUT"/tick-*.txt 2>/dev/null | head -1)
+  [ -n "$tick" ] && tick=$(basename "$tick")
+  echo "info 16b reminder toast in a tick snapshot: ${tick:-none}"
+  return $bad
+}
+
 # Part 5: find the three files and run the checker
 grade() {
-  local proj handoff transcript
-  proj="$HOME/.claude/projects/$(echo "$DEST" | sed 's#[/.]#-#g')"
-  transcript=$(ls -t "$proj"/*.jsonl 2>/dev/null | head -1)
+  local handoff transcript rc
   handoff=$(grep -o 'kind=stat path="[^"]*"' "$LOG" 2>/dev/null | tail -1 | sed 's/^kind=stat path="//; s/"$//')
+  # The /clear in step 16c starts a new, nearly empty transcript, so step 16c saves the run's own (the newest just
+  # before the /clear) to transcript.txt. The handoff path does not name the session, so it cannot be used.
+  # The newest is the fallback, for a run that stopped before step 16c.
+  transcript=$(cat "$OUT/transcript.txt" 2>/dev/null)
+  [ -n "$transcript" ] && [ -f "$transcript" ] || transcript=$(ls -t "$PROJ"/*.jsonl 2>/dev/null | head -1)
   step "grade: transcript=${transcript:-none} handoff=${handoff:-none}"
   [ -n "$transcript" ] && [ -n "$handoff" ] || { step "grade: missing files"; return 1; }
   "$NODE" "$REPO/tests/e2e/check.mjs" "$LOG" "$handoff" "$transcript" | tee "$OUT/check.txt"
+  rc=${PIPESTATUS[0]}
+  { echo; view; } | tee -a "$OUT/check.txt"
+  [ "${PIPESTATUS[0]}" = 0 ] && [ "$rc" = 0 ]
 }
 if [ "${GRADE_ONLY:-}" = 1 ]; then grade; exit $?; fi
 command -v tmux >/dev/null || { echo "tmux not found (brew install tmux)"; exit 1; }
@@ -48,7 +74,7 @@ ask_and_wait() { # one Part 3 question; waits for the next turn.complete
 }
 
 $T kill-server 2>/dev/null
-rm -f "$LOG" "$OUT"/snap-*.txt "$OUT"/tick-*.txt "$OUT/steps.txt" "$OUT/check.txt"
+rm -f "$LOG" "$OUT"/snap-*.txt "$OUT"/tick-*.txt "$OUT/steps.txt" "$OUT/check.txt" "$OUT/transcript.txt"
 step "fixtures"; bash "$REPO/tests/e2e/make-fixtures.sh" "$DEST" haiku > "$OUT/fixtures.txt" 2>&1 || { step "fixtures failed"; exit 1; }
 CMD=$(tail -1 "$OUT/fixtures.txt")
 step "launch: $CMD"
@@ -102,6 +128,18 @@ step "step 16: pause"
 type_line "/auto-compact:pause"
 wait_for 'ev=command.pause' 1 30 || step "no pause"
 sleep 2; snap paused
+step "step 16b: one answer while paused (one reminder toast)"
+ask_and_wait 'Read doc-02.md and reply with only its first line.' reminded
+step "step 16c: /clear (the pause and its line stay)"
+ls -t "$PROJ"/*.jsonl 2>/dev/null | head -1 > "$OUT/transcript.txt"   # the run's own; /clear starts a newer one
+step "transcript before /clear: $(cat "$OUT/transcript.txt")"
+type_line "/clear"
+wait_for 'ev=reset' 1 30 || step "no reset"
+sleep 2; snap cleared
+step "step 16d: resume (the line goes)"
+type_line "/auto-compact:pause"
+wait_for 'ev=command.pause' 2 30 || step "no resume"
+sleep 2; snap resumed
 step "step 17: exit"
 type_line "/exit"
 for i in $(seq 1 20); do $T has-session -t $S 2>/dev/null || break; sleep 1; done

@@ -44,7 +44,7 @@ Five options, set in user settings under `pluginConfigs["auto-compact@auto-compa
 ## Commands
 
 - `/auto-compact:now [focus]` writes a handoff and compacts now. The optional focus tells the handoff what to keep.
-- `/auto-compact:pause` pauses or resumes auto-compact for the session. It also frees a session that keeps holding messages.
+- `/auto-compact:pause` pauses or resumes auto-compact for the session. It also frees a session that keeps holding messages. While paused, the band above the prompt says so (`Auto-compact is paused. Run /auto-compact:pause to resume.`), and a toast reminds you as the context grows: once at the soft threshold, once at the hard threshold, and once at every further 50,000 tokens. The reminders only remind; nothing resumes until you run the command again.
 
 A pause is lost on every reload and every new session.
 
@@ -75,7 +75,7 @@ Do this in any clone used to work on this plugin. Its sessions print marker line
 - A handoff counts only if `handoff.md` is not empty and was written during the current run: after the plugin's first ask, or, for a handoff you run yourself, after that turn began. An older file is treated as missing, so a session is never compacted on a handoff left over from an earlier run.
 - In normal mode a failed handoff backs off: the plugin asks again after `retryTurns` turn ends or `retryMinutes` minutes.
 - In forced mode a failed handoff gets one more ask. If that fails too, the plugin checks the session's handoff file once more and compacts only if that file was written during this run. Otherwise it backs off without compacting.
-- Three forced runs in a row that end without a compaction pause the plugin, with a toast that says so. Run `/auto-compact:pause` to resume.
+- Three forced runs in a row that end without a compaction pause the plugin, with a toast that says so. Run `/auto-compact:pause` to resume. While it stays paused, the band line names the cause, for example `Auto-compact is paused (the forced handoff failed in 3 runs in a row). Run /auto-compact:pause to resume.` A pause after three errors in a row, or after three failed compactions, is named the same way.
 
 ## Known limits
 
@@ -89,5 +89,5 @@ Do this in any clone used to work on this plugin. Its sessions print marker line
 ## Testing a change
 
 - Unit tests and checks: `claude plugin test .`, `tsc -p .`, `claude plugin validate . --strict`, `node tests/check-skill.mjs`, `node tests/e2e/check.test.mjs`, `node tests/e2e/check-goahead.test.mjs`.
-- Live end-to-end run: `bash tests/e2e/drive.sh`. It needs tmux (`brew install tmux`). It starts Claude Code on the haiku model in a throwaway folder (`/private/tmp/auto-compact-e2e-auto`) inside a detached tmux session, runs the steps of `tests/e2e/CHECKLIST.md` Parts 1 to 4, and grades the run with `tests/e2e/check.mjs` (Part 5). It takes about 2 minutes and should end with PASS for conditions 1 to 9. Pane snapshots and `check.txt` go to `/private/tmp/auto-compact-e2e-auto-out`. Run it after any change to the hooks or the handoff skill.
+- Live end-to-end run: `bash tests/e2e/drive.sh`. It needs tmux (`brew install tmux`). It starts Claude Code on the haiku model in a throwaway folder (`/private/tmp/auto-compact-e2e-auto`) inside a detached tmux session, runs the steps of `tests/e2e/CHECKLIST.md` Parts 1 to 4, and grades the run with `tests/e2e/check.mjs` (Part 5). It takes about 2 minutes and should end with PASS for conditions 1 to 10 and for the paused-line checks 16a, 16c and 16d, which it grades from the pane snapshots. Pane snapshots and `check.txt` go to `/private/tmp/auto-compact-e2e-auto-out`. Run it after any change to the hooks or the handoff skill.
 - Go-ahead run: `bash tests/e2e/drive-goahead.sh all <label> [runs]`. It tests what Claude does with a go-ahead across a compaction, on the sonnet model by default. Each of four scenarios (a go-ahead, a proposal only, a go-ahead withdrawn after the compaction, a plain request without the words "go ahead") starts a background job, forces a compaction with `/auto-compact:now`, waits for the job, and grades the files on disk with `tests/e2e/check-goahead.mjs`. A scenario takes about 5 minutes. `PLUGIN_DIR=<folder>` tests another checkout, such as `main`, with the driver from this one. Run it after any change to how the handoff records or the session honours a go-ahead.

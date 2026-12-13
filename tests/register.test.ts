@@ -1,7 +1,8 @@
 import { test, expect, mock } from 'claude-code/testing'
-import type { Engine, MockClock } from 'claude-code/testing'
+import type { Engine, Mounted, MockClock } from 'claude-code/testing'
 import type { FsStat, On, PromptSubmitInput, RenderSurface, SessionCompactResult } from 'claude-code'
 import { buildWake, WAKE_TAG } from '../hooks/lib/ask'
+import { PLUGIN_VERSION } from '../hooks/lib/constants'
 
 // Adapter tests (design item 23) against the kit's stand-in host. Expected values come from
 // ref 2.5 (with 1.x and Appendix B for exact texts) for the original behavior, and from design
@@ -36,6 +37,7 @@ type Opts = {
 
 type Host = {
   clock: MockClock
+  tokens: number // what $.session.usage() answers as the context's token count; TOKENS unless a test sets it
   trace: string[] // everything the plugin did, in order; debug lines as `debug:<line>`
   debugTries: number
   submits: PromptSubmitInput[]
@@ -54,6 +56,7 @@ function host(on: On, o: Opts = {}): Host {
   const trace: string[] = []
   const h: Host = {
     clock: mock.clock(on, { now: T0 }),
+    tokens: TOKENS,
     trace,
     debugTries: 0,
     submits: [],
@@ -100,7 +103,7 @@ function host(on: On, o: Opts = {}): Host {
     if (o.surfaces instanceof Error) throw o.surfaces
     return { value: o.surfaces ?? [] }
   })
-  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: TOKENS, window: 1_000_000 }, rateLimits: [] } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: h.tokens, window: 1_000_000 }, rateLimits: [] } }))
   on('fs.stat', async (_$, e) => {
     trace.push(`stat:${e.path}`)
     const a = await nth(o.stat ?? [file(5852, h.clock.now())], stats++)
@@ -205,7 +208,7 @@ test('t01 load line (design items 10, 11; docs/deviations.md entry 16)', { optio
   expect(await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })).toEqual({ cwd: '/x' })
   expect(h.debug()).toHaveLength(1)
   // item 11: the version, the surface, and the five options after defaults are applied.
-  expect(h.debug()[0]).toMatch(/^dbg id=[0-9a-f]{4} load=1 v=0\.1\.0 surface=terminal soft=120000 hard=350000 turns=3 minutes=5 countdown=20$/)
+  expect(h.debug()[0]).toMatch(new RegExp(`^dbg id=[0-9a-f]{4} load=1 v=${PLUGIN_VERSION.replace(/\./g, '\\.')} surface=terminal soft=120000 hard=350000 turns=3 minutes=5 countdown=20$`))
   expect(h.plain()).toEqual([])
 })
 
@@ -925,4 +928,101 @@ test('t31 an accepted retry is reported to the reducer: wakeretry goes back to 0
   await h.clock.settle()
   // Wake 1 was refused; only the retry (wake 2) was taken, so one wake.sent line, with the retry closed.
   expect(one(h, { ev: 'wake.sent' })).toEqual(expect.objectContaining({ wake: '0', wakeretry: '0', wakehold: '0' }))
+})
+
+// --- t32-t37, the pause shown (docs/deviations.md entry 23) ---------------------------------------------------------
+
+const PAUSED_LINE = 'Auto-compact is paused. Run /auto-compact:pause to resume.'
+const PAUSED_BECAUSE = (cause: string) => `Auto-compact is paused (${cause}). Run /auto-compact:pause to resume.`
+const COMPACTING = '*** Auto-compacting: messages will queue ***'
+const REMINDER_TAIL = 'Run /auto-compact:pause to resume.'
+
+// The band above the prompt, held as the terminal shows it.
+const mountBand = ($: Engine) => $.ui.mount({
+  plugin: 'auto-compact',
+  surface: 'terminal',
+  component: 'AbovePrompt',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 100, scroll: { offset: 0, bodyRows: 20 }, view: {} },
+})
+// The band's rows, top to bottom, as text and colour.
+const bandRows = async (ui: Mounted<'terminal', 'AbovePrompt'>): Promise<string[]> =>
+  (await ui.findAll({ type: 'Text' })).map(x => `${String(x.props.color)}:${x.text}`)
+
+test('t32 the band: pause shows the paused line, resume removes it (entry 23)', async ($, on) => {
+  host(on)
+  const ui = await mountBand($)
+  expect(await bandRows(ui)).not.toContain(`warning:${PAUSED_LINE}`)
+  await command($, 'pause')
+  expect(await bandRows(ui)).toEqual([`warning:${PAUSED_LINE}`])
+  await command($, 'pause')
+  expect(await bandRows(ui)).not.toContain(`warning:${PAUSED_LINE}`)
+})
+
+for (const reason of ['clear', 'resume'] as const) {
+  test(`t33 the paused line stays through session.end ${reason}: drawn from the machine, not from \$.state (entry 23)`, async ($, on) => {
+    host(on)
+    const ui = await mountBand($)
+    await command($, 'pause')
+    await $.session.end({ reason, sessionId: 's1', resume: { id: 's1' } })
+    expect(await bandRows(ui)).toEqual([`warning:${PAUSED_LINE}`])
+    expect(await command($, 'pause')).toEqual({ text: 'Auto-compact resumed' })
+    expect(await bandRows(ui)).not.toContain(`warning:${PAUSED_LINE}`)
+  })
+}
+
+test('t34 an automatic pause names its cause in the band (entry 23; deviations entry 19)', async ($, on) => {
+  const h = host(on)
+  const ui = await mountBand($)
+  for (let run = 1; run <= 3; run++) {
+    await command($, 'now')
+    for (const attempt of [1, 2]) {
+      await h.clock.settle()
+      await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: `r${run}a${attempt}` })
+      await $.turn.complete(end('no marker', `r${run}a${attempt}`))
+      await $.turn.complete(end('none again', `r${run}a${attempt}b`))
+    }
+  }
+  expect(await bandRows(ui)).toEqual([`warning:${PAUSED_BECAUSE('the forced handoff failed in 3 runs in a row')}`])
+})
+
+test('t35 no paused line during a /now run from PAUSED; it is back, alone, when the run ends (entry 23)', async ($, on) => {
+  const h = host(on)
+  const ui = await mountBand($)
+  await command($, 'pause')
+  await command($, 'now')
+  expect(await bandRows(ui)).toEqual([`warning:${COMPACTING}`])
+  await h.clock.settle()
+  await $.turn.start({ text: HOST_PREFIX + lastAsk(h), turnId: 'ask1' })
+  await toCompaction($, h)
+  expect(h.toasts()).toContain('Auto-compacted 250000 -> 20000')
+  expect(await bandRows(ui)).toEqual([`warning:${PAUSED_LINE}`])
+})
+
+test('t36 the paused line sits above the memory notices (entry 23; spec 4.15)', async ($, on) => {
+  host(on)
+  const ui = await mountBand($)
+  await command($, 'pause')
+  await $.turn.complete(end('MEMORY-WRITTEN: /m/a.md: tabs', 't1'))
+  const rows = await bandRows(ui)
+  expect(rows.slice(0, 1)).toEqual([`warning:${PAUSED_LINE}`])
+  expect(rows).toContain('success:Memory written: /m/a.md: tabs')
+})
+
+test('t37 while paused: one reminder toast at soft, at hard and at each 50k step past hard; no ask (entry 23)', async ($, on) => {
+  const h = host(on)   // the default thresholds: soft 200000, hard 350000
+  await command($, 'pause')
+  const answer = async (tokens: number, turnId: string) => {
+    h.tokens = tokens
+    await $.turn.complete(end('ok', turnId))
+  }
+  for (const [i, tokens] of [210_000, 220_000, 360_000, 370_000, 420_000, 430_000, 1_000, 420_000].entries()) await answer(tokens, `t${i}`)
+  await h.clock.advance(COUNTDOWN_MS * 2)
+  expect(h.toasts()).toEqual([
+    `Auto-compact is paused, and the context (210000 tokens) is past the soft threshold (200000). ${REMINDER_TAIL}`,
+    `Auto-compact is paused, and the context (360000 tokens) is past the hard threshold (350000). ${REMINDER_TAIL}`,
+    `Auto-compact is paused, and the context (420000 tokens) is past 400000, 50000 over the hard threshold (350000). ${REMINDER_TAIL}`,
+    `Auto-compact is paused, and the context (420000 tokens) is past 400000, 50000 over the hard threshold (350000). ${REMINDER_TAIL}`,
+  ])
+  expect(h.submits).toEqual([])
+  expect(h.trace.filter(x => x.startsWith('banner:*'))).toEqual([])
 })

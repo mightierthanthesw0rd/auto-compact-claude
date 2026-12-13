@@ -35,6 +35,9 @@ const PAUSE: Event = { type: 'command.pause' }
 const CALLED: Event = { type: 'compact.called' }
 const RESET: Event = { type: 'reset' }
 const err = (message = 'boom'): Event => ({ type: 'handler.error', message })
+// docs/deviations.md entry 23: the reminder a PAUSED answer toasts (CFG soft 150000, hard 300000)
+const REMIND_SOFT = (t: number) => toast(`Auto-compact is paused, and the context (${t} tokens) is past the soft threshold (150000). Run /auto-compact:pause to resume.`)
+const REMIND_400K = toast('Auto-compact is paused, and the context (400000 tokens) is past 400000, 100000 over the hard threshold (300000). Run /auto-compact:pause to resume.')
 
 const compacting = (step: State['compact'], over: Partial<State> = {}) =>
   at('COMPACTING', { mode: 'normal', compact: step, tokensAtAsk: 200000, lastGoodHandoff: P, ...over })
@@ -219,10 +222,11 @@ test('COMPACTING scheduled, memory line: memory notices only (ref 1.6 step 4, 1.
   expect(kinds(r.effects)).toEqual(['memoryNotice', 'memoryBand'])
 })
 for (const [name, answer, tokens] of [['above hard', 'done', 400000], ['soft, no marker', '', 200000], ['no token count', '', undefined], ['NOT-NOW', 'NOT-NOW: busy', 200000], ['bad path', 'HANDOFF-READY: /private/tmp/x/handoff.md (3 lines)', 200000]] as const) {
-  test(`PAUSED turn end (${name}): nothing, failures kept (ref 1.6 steps 2-3, 1.7.6, 1.18)`, () => {
+  test(`PAUSED turn end (${name}): only the paused reminder, failures kept (ref 1.6 steps 2-3, 1.7.6, 1.18; docs/deviations.md entry 23)`, () => {
     const s = at('PAUSED', { failures: 2, compactFailures: 1 })
     const r = reduce(s, end(tokens, { answer }), CFG)
-    expect(r.state).toEqual(s); expect(r.effects).toEqual([])
+    const [step, effects] = tokens === undefined ? [0, []] : tokens === 400000 ? [400000, [REMIND_400K]] : [150000, [REMIND_SOFT(tokens)]]
+    expect(r.state).toEqual({ ...s, pausedToastStep: step }); expect(r.effects).toEqual(effects)
   })
 }
 
@@ -312,10 +316,10 @@ test('pause from each phase of a run: PAUSED, run cleared (ref 1.12, 2.6.9)', ()
     expect(r.effects).toEqual([CANCEL, CLEAR_BANNER, PAUSED_REPLY])
   }
 })
-test('pause during the ask turn: the late HANDOFF-READY is ignored (ref 1.12, 1.7.6)', () => {
+test('pause during the ask turn: the late HANDOFF-READY is ignored; only the paused reminder (ref 1.12, 1.7.6; docs/deviations.md entry 23)', () => {
   const p = reduce(asking(), PAUSE, CFG).state
   const r = reduce(p, end(200000, { answer: READY }), CFG)
-  expect(r.state).toEqual(p); expect(r.effects).toEqual([])
+  expect(r.state).toEqual({ ...p, pausedToastStep: 150000 }); expect(r.effects).toEqual([REMIND_SOFT(200000)])
 })
 test('pause in PAUSED: resume to WATCH, counters 0, reply only (ref 1.12, 1.13, B.6)', () => {
   const r = reduce(at('PAUSED', { failures: 3, compactFailures: 3, lastGoodHandoff: OLD }), PAUSE, CFG)

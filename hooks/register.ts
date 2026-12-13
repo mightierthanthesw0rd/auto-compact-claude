@@ -5,7 +5,7 @@ import { buildAsk, buildCompactInstructions, buildWake } from './lib/ask'
 import { PLUGIN_VERSION } from './lib/constants'
 import { formatAdapterLine, formatEventLine, formatLoadLine } from './lib/debug-line'
 import type { Config, Effect, Event, State } from './lib/reducer'
-import { first60, initialState, normalizeConfig, reduce } from './lib/reducer'
+import { first60, initialState, normalizeConfig, pausedLine, reduce } from './lib/reducer'
 import { keptAfterError, runEach } from './lib/run-each'
 
 // The adapter: engine events in, reducer events out; reducer effects run through `$`.
@@ -78,6 +78,8 @@ function debug($: Api, line: () => string): void {
 
 // Reduce, store the result, run its effects; returns the effects (the command hooks read `reply`).
 // `seen` gets the effects before any runs, so a caller learns them even if one then throws.
+// The band's paused line is drawn from the stored state (docs/deviations.md entry 23), which no atom write
+// follows, so a change to it asks the band to draw again.
 // Review M4: once an effect throws, the rest are skipped except a replay (submitUser), whose text the
 // stored state no longer holds, and the wake (submitWake, entry 22), whose flag the stored state has cleared;
 // then the first error goes to the caller's error path.
@@ -86,6 +88,13 @@ async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void
   const r = reduce(current, event, cfg)
   current = r.state
   debug($, () => formatEventLine(loadId, before, event, r.state, r.effects))
+  if (pausedLine(before) !== pausedLine(r.state)) {
+    try {
+      $.ui.invalidate('ui.render')
+    } catch {
+      // A redraw is not essential: it must not skip this event's effects (a replay, a wake), as in debug().
+    }
+  }
   seen?.(r.effects)
   await runEach(r.effects, effect => runEffect($, effect), keptAfterError)
   return r.effects
@@ -549,16 +558,21 @@ export const register: Register = (on, options) => {
   on('command.run', { command: COMMANDS.now }, async ($, e, next) => ((await active($)) ? runNow($, e.args) : next(e)))
   on('command.run', { command: COMMANDS.pause }, async ($, e, next) => ((await active($)) ? runPause($) : next(e)))
 
-  // The band above the prompt: the banner, then one row per memory notice (spec 4.15, route b).
+  // The band above the prompt: the banner, the paused line, then one row per memory notice (spec 4.15, route b).
+  // The paused line comes from the machine's state in this module, not from an atom: the host clears `$.state`
+  // on /clear while the pause, which lives here, goes on (docs/deviations.md entry 23). After a reload the
+  // machine starts afresh, so a pause and its line are gone together; the load draws the band again.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!(await active($))) return next(e)
     const banner = await read($, bannerAtom)
     const notices = await read($, noticesAtom)
-    if (e.props.hasSurvey || (banner === null && notices.length === 0)) return next(e)
+    const paused = pausedLine(current)
+    if (e.props.hasSurvey || (banner === null && paused === null && notices.length === 0)) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
     const rows: unknown[] = []
     if (banner !== null) rows.push(h(Text, { color: 'warning' }, banner))
+    if (paused !== null) rows.push(h(Text, { color: 'warning' }, paused))
     for (const n of notices) rows.push(h(Text, { color: 'success' }, `Memory written: ${n.file}: ${n.rule}`))
     // The host types `h` as RenderNode | null | undefined; only an element tree is a valid render result.
     const band = h(Box, { flexDirection: 'column' }, ...rows)

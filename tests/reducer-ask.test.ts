@@ -14,6 +14,8 @@ const CLEAR_BANNER = { type: 'banner', text: null }
 const pathToast = (p: string) => ({ type: 'toast', text: `Handoff path rejected, not an auto-compact handoff file: ${p}` }) // ref B.4
 const NO_MARKER_LOG = { type: 'log', text: 'auto-compact: no marker after 2 turn ends; treated as not-now' } // ref 1.7.3, B.5
 // ref B.4's "no good snapshot" toast, reworded by docs/deviations.md entry 18 (the fallback now compacts only on a file written this run)
+// docs/deviations.md entry 23: a PAUSED answer at 400000 tokens toasts the reminder for the 400000 step (CFG hard 300000)
+const REMIND_400K = { type: 'toast', text: 'Auto-compact is paused, and the context (400000 tokens) is past 400000, 100000 over the hard threshold (300000). Run /auto-compact:pause to resume.' }
 const NONE_TOAST = { type: 'toast', text: 'Forced handoff failed twice; not compacting: no handoff file is known for this session' }
 
 const asking = (over: Partial<State> = {}) => at('ASKING', { mode: 'normal', tokensAtAsk: 200000, ...over })
@@ -246,10 +248,10 @@ test('BACKOFF bad path: stays BACKOFF, clock restarted, path toast (ref 2.6.3)',
   const r = reduce(backoff({ backoff: { sinceMs: 0, turns: 2 } }), end(200000, { answer: READY_BAD, nowMs: 60000 }), CFG)
   expect(r.state.backoff).toEqual({ sinceMs: 60000, turns: 0 }); expect(r.effects).toEqual([pathToast(BAD)])
 })
-test('PAUSED HANDOFF-READY ignored, failures not reset (ref 1.6 steps 2-3, 1.7.6)', () => {
+test('PAUSED HANDOFF-READY ignored, failures not reset; only the paused reminder (ref 1.6 steps 2-3, 1.7.6; docs/deviations.md entry 23)', () => {
   const s = at('PAUSED', { failures: 3 })
   const r = reduce(s, end(400000, { answer: READY }), CFG)
-  expect(r.state).toEqual(s); expect(r.effects).toEqual([])
+  expect(r.state).toEqual({ ...s, pausedToastStep: 400000 }); expect(r.effects).toEqual([REMIND_400K])
 })
 test('COMPACTING verifying HANDOFF-READY: nothing (ref 1.6 step 4, 1.7.4)', () => {
   const s = verifying()
@@ -332,10 +334,10 @@ test('memory effects come after the phase effects: ASKING HANDOFF-READY (ref 1.6
 test('memory effects after a countdown start in WATCH (ref 1.6 step 2)', () => {
   expect(kinds(reduce(at('WATCH'), end(200000, { answer: M1 }), CFG).effects)).toEqual(['banner', 'startCountdown', 'memoryNotice', 'memoryBand'])
 })
-test('memory notices surface in PAUSED; nothing else changes (ref 1.6 step 3, 1.11)', () => {
+test('memory notices surface in PAUSED, after the paused reminder; nothing else changes (ref 1.6 step 3, 1.11; docs/deviations.md entry 23)', () => {
   const r = reduce(at('PAUSED', { failures: 2 }), end(400000, { answer: `${READY}\n${M1}` }), CFG)
-  expect(r.state).toEqual(at('PAUSED', { failures: 2, memoryNotices: [n1] }))
-  expect(r.effects).toEqual([{ type: 'memoryNotice', ...n1 }, { type: 'memoryBand', notices: [n1] }])
+  expect(r.state).toEqual(at('PAUSED', { failures: 2, memoryNotices: [n1], pausedToastStep: 400000 }))
+  expect(r.effects).toEqual([REMIND_400K, { type: 'memoryNotice', ...n1 }, { type: 'memoryBand', notices: [n1] }])
 })
 test('memory notices surface in COMPACTING (ref 1.6 step 4)', () => {
   expect(kinds(reduce(verifying(), end(200000, { answer: M1 }), CFG).effects)).toEqual(['memoryNotice', 'memoryBand'])

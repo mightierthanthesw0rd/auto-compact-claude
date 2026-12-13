@@ -109,6 +109,20 @@ export function check(debugText, handoffText, transcriptText) {
   const secondDone = i9c >= 0 && ls.slice(0, i9c).some((l) => l.kind === 'compact' && l.result === 'done')
   add(9, 'command', secondDone, i9 < 0 ? 'no command.now event line' : i9s < 0 ? 'no send what=ask result=started after it' : i9c < 0 ? 'no compact result=done after the send' : 'that compact is the first done compact, not a second one')
 
+  // 10 the pause shown (docs/deviations.md entry 23; CHECKLIST steps 16 to 16d): from the pause to the resume, exactly one
+  // reminder toast (a PAUSED answer's event line with a toast effect; in PAUSED no other turn-end toast exists), a reset
+  // (the /clear) that stays PAUSED after it, then the resume. Whether the band line shows is in the pane snapshots.
+  const i10 = ls.findIndex((l) => l.ev === 'command.pause' && (l.ph ?? '').endsWith('>PAUSED'))
+  const i10r = i10 < 0 ? -1 : firstFrom(ls, i10, (l) => l.ev === 'command.pause' && l.ph === 'PAUSED>WATCH')
+  const span = i10r < 0 ? [] : ls.slice(i10, i10r)
+  const reminders = span.filter((l) => l.ev === 'turn.complete' && l.ph === 'PAUSED>PAUSED' && list(l.fx).includes('toast'))
+  const lastReminder = span.lastIndexOf(reminders.at(-1))
+  const kept = reminders.length > 0 && span.some((l, k) => k > lastReminder && l.ev === 'reset' && l.ph === 'PAUSED>PAUSED')
+  add(10, 'pause shown', reminders.length === 1 && kept,
+    i10 < 0 ? 'no command.pause line into PAUSED' : i10r < 0 ? 'no command.pause line with ph=PAUSED>WATCH (the resume) after it'
+      : reminders.length !== 1 ? `${reminders.length} paused turn ends with a toast between the pause and the resume (want 1)`
+        : 'no reset line with ph=PAUSED>PAUSED (the /clear) after the reminder')
+
   // host rows
   const pick = (f, set) => [...new Set(ls.map((l) => l[f]).filter((x) => x !== undefined))].join(',') || (set ?? '-')
   const load = ls.find((l) => l.load === '1')

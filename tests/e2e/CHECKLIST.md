@@ -30,7 +30,7 @@ Repo path used below: `/Users/apenn/git-projects/auto-compact/auto-compact-claud
    grep ' dbg id=' /private/tmp/auto-compact-e2e/debug.log | head -3
    ```
 
-   You should see: a line with `load=1 v=0.1.0 surface=terminal soft=30000 hard=60000 turns=3 minutes=5 countdown=5`. If nothing appears, the plugin did not load: stop and tell the controller. Expect one `load=1` line only: `tests/e2e/settings.json` turns the installed copy off in the test folder, so only the `--plugin-dir` copy runs. Two `load=1` lines with different ids mean both copies loaded: stop and tell the controller.
+   You should see: a line with `load=1 v=0.2.0 surface=terminal soft=30000 hard=60000 turns=3 minutes=5 countdown=5`. If nothing appears, the plugin did not load: stop and tell the controller. Expect one `load=1` line only: `tests/e2e/settings.json` turns the installed copy off in the test folder, so only the `--plugin-dir` copy runs. Two `load=1` lines with different ids mean both copies loaded: stop and tell the controller.
 
 ## Part 2: The ask, the handoff and the held message
 
@@ -100,7 +100,25 @@ Repo path used below: `/Users/apenn/git-projects/auto-compact/auto-compact-claud
 
     `/auto-compact:pause`
 
-    You should see: the reply `Auto-compact paused` (a command reply, not a toast).
+    You should see: the reply `Auto-compact paused` (a command reply, not a toast), and above the prompt the line `Auto-compact is paused. Run /auto-compact:pause to resume.` (docs/deviations.md entry 23).
+
+16a. Check that the line from step 16 stays above the prompt.
+
+16b. Type this and press Enter:
+
+    `Read doc-02.md and reply with only its first line.`
+
+    You should see: Claude replies, and one toast `Auto-compact is paused, and the context (<number> tokens) is past ...` naming a threshold (or `past <step>, <n> over the hard threshold (60000)`). No countdown banner, no ask. The line is still there.
+
+16c. Type `/clear` and press Enter.
+
+    You should see: the conversation cleared, and the line `Auto-compact is paused. Run /auto-compact:pause to resume.` still above the prompt.
+
+16d. Type this and press Enter:
+
+    `/auto-compact:pause`
+
+    You should see: the reply `Auto-compact resumed`, and the line gone.
 
 17. Type `/exit` and press Enter.
 
@@ -110,16 +128,16 @@ In terminal B:
 
 18. Debug file (fixed path): `/private/tmp/auto-compact-e2e/debug.log`
 
-19. Transcript (the newest one):
-
-    ```
-    ls -t ~/.claude/projects/-private-tmp-auto-compact-e2e/*.jsonl | head -1
-    ```
-
-20. Handoff file: the path from the `HANDOFF-READY:` line in step 8. If you lost it, find it from the debug file:
+19. Handoff file: the path from the `HANDOFF-READY:` line in step 8. If you lost it, find it from the debug file:
 
     ```
     grep -o 'kind=stat path="[^"]*"' /private/tmp/auto-compact-e2e/debug.log | tail -1
+    ```
+
+20. Transcript: the newest one that holds a compaction. The `/clear` in step 16c started a newer, nearly empty transcript, so do not take the newest one. The handoff path does not name the session either. This lists the newest transcript with a compaction first; check that its time is this run's, not an earlier run's:
+
+    ```
+    ls -lt $(grep -l compact_boundary ~/.claude/projects/-private-tmp-auto-compact-e2e/*.jsonl) | head -1
     ```
 
 21. Run the checker, replacing the two angle-bracket parts. If `node` is not found, use `/Users/apenn/.local/nodejs/bin/node`:
@@ -129,7 +147,7 @@ In terminal B:
     node tests/e2e/check.mjs /private/tmp/auto-compact-e2e/debug.log <handoff file> <transcript file>
     ```
 
-    You should see: `PASS` for conditions 1 to 9 (condition 4 may say `NOT-RECORDED`; then use your step 13 answer), followed by the host-row values. Send the whole output, and your notes from steps 6, 7, 11, 12 and 13, to the controller.
+    You should see: `PASS` for conditions 1 to 10 (condition 4 may say `NOT-RECORDED`; then use your step 13 answer), followed by the host-row values. Condition 10 checks the debug file for steps 16 to 16d: one reminder toast while paused, the `/clear` kept the pause, then the resume; whether the line showed is your note from those steps. Send the whole output, and your notes from steps 6, 7, 11, 12, 13 and 16 to 16d, to the controller.
 
 ## Part 6: The extra run (not a pass condition)
 
