@@ -14,6 +14,7 @@ const CANCEL = { type: 'cancelTimers' }
 const SCHEDULE = { type: 'scheduleCompact', delayMs: 1000 }                 // ref 1.5 COMPACT_DELAY_MS
 const toast = (text: string) => ({ type: 'toast', text })
 const reply = (text: string) => ({ type: 'reply', text })
+const USER = (text: string) => ({ type: 'submitUser', text })                 // ref 1.10 Release, 2.6.10
 // ref B.6
 const ALREADY = reply('Auto-compact is already running.')
 const STARTED = reply('Auto-compact started (forced).')
@@ -38,6 +39,8 @@ const err = (message = 'boom'): Event => ({ type: 'handler.error', message })
 // docs/deviations.md entry 23: the reminder a PAUSED answer toasts (CFG soft 150000, hard 300000)
 const REMIND_SOFT = (t: number) => toast(`Auto-compact is paused, and the context (${t} tokens) is past the soft threshold (150000). Run /auto-compact:pause to resume.`)
 const REMIND_400K = toast('Auto-compact is paused, and the context (400000 tokens) is past 400000, 100000 over the hard threshold (300000). Run /auto-compact:pause to resume.')
+// docs/deviations.md entry 24: a main-agent turn ends without an answer while the compaction is rejected
+const TURN_ENDED = (reason: string) => toast(`Auto-compact: not compacting; a turn ended (${reason}) before the compaction could run`)
 
 const compacting = (step: State['compact'], over: Partial<State> = {}) =>
   at('COMPACTING', { mode: 'normal', compact: step, tokensAtAsk: 200000, lastGoodHandoff: P, ...over })
@@ -99,12 +102,75 @@ test('COMPACTING rejected, turn end with a memory line: reschedule, then the mem
   const r = reduce(compacting('rejected', { rejections: 1 }), end(200000, { answer: 'MEMORY-WRITTEN: /m/a.md: tabs' }), CFG)
   expect(kinds(r.effects)).toEqual(['scheduleCompact', 'memoryNotice', 'memoryBand'])
 })
-test('COMPACTING rejected, aborted or subagent turn end: no retry (ref 1.6 step 1, 1.7.4 "next main-agent answer turn end")', () => {
+test('COMPACTING rejected, aborted main-agent turn end: settles to BACKOFF, banner cleared, the turn-ended toast (docs/deviations.md entry 24)', () => {
   const s = compacting('rejected', { rejections: 1 })
-  for (const e of [end(200000, { reason: 'aborted' }), end(200000, { isMainAgent: false })]) {
-    const r = reduce(s, e, CFG)
-    expect(r.state).toEqual(s); expect(r.effects).toEqual([])
+  const r = reduce(s, end(200000, { reason: 'aborted' }), CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', backoff: { sinceMs: 0, turns: 0 }, lastGoodHandoff: P, ...cleared })
+  expect(r.effects).toEqual([CLEAR_BANNER, TURN_ENDED('aborted')])
+})
+test('COMPACTING rejected, subagent turn end: no change, no effects (ref 1.6 step 1, 1.7.4 "next main-agent answer turn end")', () => {
+  const s = compacting('rejected', { rejections: 1 })
+  const r = reduce(s, end(200000, { isMainAgent: false }), CFG)
+  expect(r.state).toEqual(s); expect(r.effects).toEqual([])
+})
+
+// ---------- Non-answer main-agent turn ends while the compaction is rejected (docs/deviations.md entry 24) ----------
+for (const reason of ['refusal', 'error'] as const) {
+  test(`COMPACTING rejected, ${reason} main-agent turn end: settles to BACKOFF with its reason in the toast (docs/deviations.md entry 24)`, () => {
+    const r = reduce(compacting('rejected', { rejections: 1 }), end(200000, { reason }), CFG)
+    expect(r.state).toMatchObject({ phase: 'BACKOFF', ...cleared })
+    expect(r.effects).toEqual([CLEAR_BANNER, TURN_ENDED(reason)])
+  })
+}
+test('COMPACTING rejected, non-answer turn end in a run begun from PAUSED: settles back to PAUSED (docs/deviations.md entry 24; ref 1.12)', () => {
+  const r = reduce(compacting('rejected', { rejections: 1, returnToPaused: true }), end(200000, { reason: 'aborted' }), CFG)
+  expect(r.state).toMatchObject({ phase: 'PAUSED', backoff: null, ...cleared })
+  expect(r.effects).toEqual([CLEAR_BANNER, TURN_ENDED('aborted')])
+})
+test('COMPACTING rejected, non-answer turn end in forced mode: BACKOFF; the next turn end at or above hard starts a new forced countdown (docs/deviations.md entry 24)', () => {
+  const s = reduce(compacting('rejected', { rejections: 1, mode: 'forced', tokensAtAsk: 320000 }), end(200000, { reason: 'error' }), CFG)
+  expect(s.state).toMatchObject({ phase: 'BACKOFF', ...cleared })
+  expect(s.effects).toEqual([CLEAR_BANNER, TURN_ENDED('error')])
+  const r = reduce(s.state, end(300000), CFG)   // CFG hardThreshold: 300000
+  expect(r.state).toMatchObject({ phase: 'COUNTDOWN', mode: 'forced', tokensAtAsk: 300000 })
+  expect(r.effects).toEqual([{ type: 'banner', text: '*** Auto-compaction in 5s ***' }, { type: 'startCountdown', ms: 5000 }])
+})
+test('COMPACTING rejected, non-answer turn end: compactFailures and failures unchanged (docs/deviations.md entry 24)', () => {
+  const r = reduce(compacting('rejected', { rejections: 1, failures: 2, compactFailures: 1 }), end(200000, { reason: 'aborted' }), CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', failures: 2, compactFailures: 1 })
+})
+test('COMPACTING scheduled or calling, non-answer turn end: no change, no effects (docs/deviations.md entry 24)', () => {
+  for (const s of [scheduled(), compacting('calling')]) {
+    for (const e of [end(200000, { reason: 'aborted' }), end(200000, { reason: 'refusal' }), end(200000, { reason: 'error' })]) {
+      const r = reduce(s, e, CFG)
+      expect(r.state).toEqual(s); expect(r.effects).toEqual([])
+    }
   }
+})
+test('COMPACTING rejected, answer turn end still reschedules (step 3a unchanged, docs/deviations.md entry 24)', () => {
+  const r = reduce(compacting('rejected', { rejections: 1 }), end(200000), CFG)
+  expect(r.state).toMatchObject({ phase: 'COMPACTING', compact: 'scheduled', rejections: 1 })
+  expect(r.effects).toEqual([SCHEDULE])
+})
+test('COMPACTING rejected, non-answer turn end with held prompts and a pending wake: the replay goes first, then the wake (docs/deviations.md entries 22, 24)', () => {
+  for (const reason of ['error', 'refusal'] as const) {
+    const r = reduce(compacting('rejected', { rejections: 1, held: ['a'], wake: true }), end(200000, { reason }), CFG)
+    expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [], wake: false })
+    expect(r.effects).toEqual([CLEAR_BANNER, TURN_ENDED(reason), USER('a'), { type: 'submitWake', id: 1 }])
+  }
+})
+test('COMPACTING rejected, Stop (aborted) with held prompts: the held go back in the prompt box — no step-0 toast, no replay — and a due wake follows (docs/deviations.md entries 22, 24)', () => {
+  for (const held of [['a'], ['a', 'b']] as const) {
+    const r = reduce(compacting('rejected', { rejections: 1, held: [...held], wake: true }), end(200000, { reason: 'aborted' }), CFG)
+    expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [], wake: false })
+    expect(r.effects).toEqual([CLEAR_BANNER, { type: 'restoreHeld', text: held.join('\n\n') }, { type: 'submitWake', id: 1 }])
+  }
+})
+test('COMPACTING rejected, Stop (aborted) with a refused, held wake: the run settles, the held go back in the prompt box, and no wake (docs/deviations.md entries 22, 24)', () => {
+  const s = compacting('rejected', { rejections: 1, held: ['a'], wake: true, wakeRetry: true, wakeHold: true })
+  const r = reduce(s, end(200000, { reason: 'aborted' }), CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [], wake: true, wakeRetry: true, wakeHold: true })
+  expect(r.effects).toEqual([CLEAR_BANNER, { type: 'restoreHeld', text: 'a' }])
 })
 test('rejected, retry, rejected again: rejections climb across the retry (ref 1.6 step 3a, 1.7.4)', () => {
   let s = reduce(scheduled(), rejected(), CFG).state

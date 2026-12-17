@@ -42,3 +42,21 @@ test('keptAfterError: dispatch keeps the replay and the wake after a throw, and 
   await expect(runEach(effects, run, keptAfterError)).rejects.toThrow('banner failed')
   expect(ran).toEqual(['banner', 'submitUser', 'submitWake'])
 })
+
+// Entry 24: a restore after a Stop clears state.held just like the replay, so dispatch keeps it too,
+// in order ahead of a wake that follows it in the same result.
+test('keptAfterError: dispatch keeps the restore after a throw, and nothing else (entry 24)', async () => {
+  const effects: Effect[] = [
+    { type: 'banner', text: null },
+    { type: 'toast', text: 'Auto-compact: not compacting; a turn ended (error) before the compaction could run' },
+    { type: 'restoreHeld', text: 'held' },
+    { type: 'submitWake', id: 1 },
+  ]
+  const ran: string[] = []
+  const run = async (e: Effect) => {
+    ran.push(e.type)
+    if (e.type === 'banner') throw new Error('banner failed')
+  }
+  await expect(runEach(effects, run, keptAfterError)).rejects.toThrow('banner failed')
+  expect(ran).toEqual(['banner', 'restoreHeld', 'submitWake'])
+})

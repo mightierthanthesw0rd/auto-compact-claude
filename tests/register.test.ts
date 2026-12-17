@@ -143,8 +143,12 @@ function host(on: On, o: Opts = {}): Host {
   on('prompt.fill', (_$, e) => {
     h.fills.push({ text: e.text, mode: e.mode })
     trace.push('box.fill')
-    if (e.mode === 'replace') h.box.text = e.text
-    return { isFilled: nth(o.filled ?? [true], h.fills.length - 1) }
+    const isFilled = nth(o.filled ?? [true], h.fills.length - 1)
+    if (isFilled) {
+      if (e.mode === 'replace') h.box.text = e.text
+      else if (e.mode === 'append') h.box.text += e.text
+    }
+    return { isFilled }
   })
   return h
 }
@@ -397,7 +401,6 @@ test('t12 a refused compact call is retried at the next main-agent answer turn e
   // The original's own rejection line is gone (docs/deviations.md entry 9).
   expect(h.trace.filter(x => x.includes('compaction rejected'))).toEqual([])
   await $.turn.complete(end('sub', 's1', { agentId: 'a1' }))
-  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
   await h.clock.advance(5_000)
   expect(lines(h, { kind: 'timer', what: 'compact', at: 'set' })).toHaveLength(1)
   expect(h.compacts).toHaveLength(1)
@@ -406,6 +409,23 @@ test('t12 a refused compact call is retried at the next main-agent answer turn e
   await h.clock.advance(1_000)
   expect(h.compacts).toHaveLength(2)
   expect(h.toasts()).toEqual(['Auto-compacted 250000 -> 20000'])
+})
+
+test('t12 an aborted main-agent turn end while COMPACTING rejected settles to BACKOFF with the toast and does not retry compaction (entry 24)', async ($, on) => {
+  const h = host(on, { compact: [new Error('a turn is running')] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  one(h, { kind: 'compact', result: 'rejected' })
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.advance(5_000)
+  expect(h.compacts).toHaveLength(1)
+  expect(h.plain().slice(-2)).toEqual([
+    'banner:null',
+    'toast:Auto-compact: not compacting; a turn ended (aborted) before the compaction could run',
+  ])
+  await $.turn.complete(end('ok', 't3'))
+  await h.clock.advance(5_000)
+  expect(h.compacts).toHaveLength(1)
 })
 
 test('t13 held in the wait before the compact call (design item 9)', async ($, on) => {
@@ -574,7 +594,7 @@ test('t18 a failed replay is toasted, then the error path runs (ref 1.10 Failed 
   await h.clock.settle()
   await toCompaction($, h)
   const t = h.plain()
-  const toast = t.indexOf(`toast:Held message not delivered: ${LONG.slice(0, 60)}`)
+  const toast = t.indexOf('toast:Held message not delivered; put back in the prompt box.')
   expect(toast).toBeGreaterThan(t.indexOf(`submit:user:${LONG}`))
   const err = t.findIndex(x => x.startsWith('log:auto-compact error: '))
   expect(err).toBeGreaterThan(toast) // ref 2.5 fail: the log line, then handler.error's toast
@@ -587,12 +607,12 @@ test('t18 a refused replay is toasted and logged, with no error (ref 1.10 Failed
   await typed($, 'short', 'ask1')
   await h.clock.settle()
   await toCompaction($, h)
-  // review M2: the box is empty, so the full text goes back in it (t24). box.read lines are left out:
-  // the stand-in's prompt.fill reads the box too.
+  // review M2: the box is empty, so the full text goes back in it (t24), then the outcome toast.
+  // box.read lines are left out: the stand-in's prompt.fill reads the box too.
   expect(h.plain().filter(x => x !== 'box.read').slice(-4)).toEqual([
     'submit:user:short',
-    'toast:Held message not delivered: short',
     'box.fill',
+    'toast:Held message not delivered; put back in the prompt box.',
     'log:auto-compact: held message not sent: a Stop stands',
   ])
 })
@@ -706,21 +726,50 @@ for (const [label, replay] of [['failed', new Error('submit failed')], ['refused
     await h.clock.settle()
     expect(h.fills.slice(before)).toEqual([{ text: LONG, mode: 'replace' }])
     expect(h.box.text).toBe(LONG)
-    expect(h.toasts()).toContain(`Held message not delivered: ${LONG.slice(0, 60)}`)
+    expect(h.toasts()).toContain('Held message not delivered; put back in the prompt box.')
   })
 }
 
-test('t24 a refused replay leaves a prompt box that already holds text alone (review M2)', async ($, on) => {
+for (const [label, replay] of [['failed', new Error('submit failed')], ['refused', { drop: 'a Stop stands' }]] as const) {
+  test(`t24 a ${label} replay appends the held text after text already in the prompt box (review M2; entry 24)`, async ($, on) => {
+    const h = host(on, { replay })
+    await toAskTurn($, h)
+    await typed($, LONG, 'ask1')
+    await h.clock.settle()
+    h.box.text = 'typed since'
+    const before = h.fills.length
+    await toCompaction($, h)
+    await h.clock.settle()
+    expect(h.fills.slice(before)).toEqual([{ text: `\n\n${LONG}`, mode: 'append' }])
+    expect(h.box.text).toBe(`typed since\n\n${LONG}`)
+    expect(h.toasts()).toContain('Held message not delivered; added to the prompt box after your text.')
+  })
+}
+
+test('t24 a refused replay leaves the prompt box alone when it already contains the held message (entry 24)', async ($, on) => {
   const h = host(on, { replay: { drop: 'a Stop stands' } })
   await toAskTurn($, h)
   await typed($, LONG, 'ask1')
   await h.clock.settle()
-  h.box.text = 'typed since'
+  h.box.text = `typed since\n\n${LONG}`
   const before = h.fills.length
   await toCompaction($, h)
   await h.clock.settle()
   expect(h.fills.slice(before)).toEqual([])
+  expect(h.box.text).toBe(`typed since\n\n${LONG}`)
+  expect(h.toasts()).toContain('Held message not delivered; already in the prompt box.')
+})
+
+test('t24 a refused replay whose append fails keeps the could-not-restore toast with the first 60 chars (entry 24)', async ($, on) => {
+  const h = host(on, { replay: { drop: 'a Stop stands' }, filled: [false] })
+  await toAskTurn($, h)
+  await typed($, LONG, 'ask1')
+  await h.clock.settle()
+  h.box.text = 'typed since'
+  await toCompaction($, h)
+  await h.clock.settle()
   expect(h.box.text).toBe('typed since')
+  expect(h.toasts()).toContain(`Held message not delivered; could not restore: ${LONG.slice(0, 60)}`)
 })
 
 // --- t25-t28, the wake after a run (docs/deviations.md entry 22) ----------------------------------------------
@@ -1025,4 +1074,106 @@ test('t37 while paused: one reminder toast at soft, at hard and at each 50k step
   ])
   expect(h.submits).toEqual([])
   expect(h.trace.filter(x => x.startsWith('banner:*'))).toEqual([])
+})
+
+// --- t38-t40, the PR 1 review fixes (docs/deviations.md entry 24, amended) --------------------------------------------
+
+// Step 0 with held prompts on an aborted end: the run settles without the step-0 toast, and the adapter
+// puts the held text back in the prompt box (the host refuses even asUser submits right after a Stop).
+const RESTORED = 'Auto-compact: not compacting (turn stopped); held message put back in the prompt box.'
+const notCompacting = (h: Host) => h.toasts().filter(x => x.startsWith('Auto-compact: not compacting'))
+
+test('t38 step-0 aborted with held prompts and an empty prompt box: no submit, the joined held text goes back in the box, one outcome toast (entry 24)', async ($, on) => {
+  const h = host(on, { compact: [new Error('a turn is running')] })
+  await toAskTurn($, h)
+  await typed($, 'first', 'ask1')
+  await typed($, 'second', 'ask1')
+  await h.clock.settle()
+  await toCompaction($, h)
+  one(h, { kind: 'compact', result: 'rejected' })
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.settle()
+  // No replay: after a Stop the host refuses even an asUser submit (entry 24's probes).
+  expect(h.submits.filter(s => 'asUser' in s.origin && s.origin.asUser)).toEqual([])
+  expect(h.box.text).toBe('first\n\nsecond')
+  expect(h.fills).toEqual([{ text: 'first\n\nsecond', mode: 'replace' }])
+  one(h, { kind: 'box', what: 'restore', empty: '1', filled: '1' })
+  expect(notCompacting(h)).toEqual([RESTORED])
+})
+
+test('t39 step-0 aborted with held prompts and a prompt box in use: appends after existing text, no submit, one outcome toast (entry 24)', async ($, on) => {
+  const h = host(on, { compact: [new Error('a turn is running')] })
+  await toAskTurn($, h)
+  await typed($, LONG, 'ask1')
+  await h.clock.settle()
+  h.box.text = 'draft'
+  await toCompaction($, h)
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.settle()
+  expect(h.submits.filter(s => 'asUser' in s.origin && s.origin.asUser)).toEqual([])
+  expect(h.fills).toEqual([{ text: `\n\n${LONG}`, mode: 'append' }])
+  expect(h.box.text).toBe(`draft\n\n${LONG}`)
+  expect(notCompacting(h)).toEqual(['Auto-compact: not compacting (turn stopped); held message added to the prompt box after your text.'])
+})
+
+test('t39 step-0 aborted when the prompt box already contains the held message: box unchanged, no duplicate, one outcome toast (entry 24)', async ($, on) => {
+  const h = host(on, { compact: [new Error('a turn is running')] })
+  await toAskTurn($, h)
+  await typed($, LONG, 'ask1')
+  await h.clock.settle()
+  h.box.text = `draft\n\n${LONG}`
+  await toCompaction($, h)
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.settle()
+  expect(h.submits.filter(s => 'asUser' in s.origin && s.origin.asUser)).toEqual([])
+  expect(h.fills).toEqual([])
+  expect(h.box.text).toBe(`draft\n\n${LONG}`)
+  expect(notCompacting(h)).toEqual(['Auto-compact: not compacting (turn stopped); held message is already in the prompt box.'])
+})
+
+test('t39 step-0 aborted when appending fails: box unchanged, could-not-restore toast with first 60 chars (entry 24)', async ($, on) => {
+  const h = host(on, { compact: [new Error('a turn is running')], filled: [false] })
+  await toAskTurn($, h)
+  await typed($, LONG, 'ask1')
+  await h.clock.settle()
+  h.box.text = 'draft'
+  await toCompaction($, h)
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.settle()
+  expect(h.box.text).toBe('draft')
+  expect(notCompacting(h)).toEqual([`Auto-compact: not compacting (turn stopped); could not restore held message: ${LONG.slice(0, 60)}`])
+})
+
+test('t39 decision-38 clean-up still leaves the box alone when it holds a draft plus the appended held message (decision 38; entry 24)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  h.box.text = 'draft\n\nhold me'
+  await typed($, 'hold me', 'ask1')
+  await h.clock.settle()
+  expect(h.fills).toEqual([])
+  expect(h.box.text).toBe('draft\n\nhold me')
+})
+
+test('t40 step-0 aborted with a held prompt and a pending wake: the box is filled before the wake goes out, and the refused wake is kept and retried at the next answered turn end (entries 22, 24)', async ($, on) => {
+  const STOPPED = 'the session was stopped and nobody has sent input since'
+  const h = host(on, { compact: [new Error('a turn is running')], wake: [{ drop: STOPPED }, 'ok'] })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await typed($, 'hold me', 'ask1')
+  await h.clock.settle()
+  await toCompaction($, h)
+  one(h, { kind: 'compact', result: 'rejected' })
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.settle()
+  // The restore runs inline, so the box is filled before the wake's deferred submit goes out.
+  expect(h.box.text).toBe('hold me')
+  expect(indexOf(h, { kind: 'box', what: 'restore' })).toBeLessThan(h.trace.indexOf('submit:wake'))
+  expect(notCompacting(h)).toEqual([RESTORED])
+  // The wake is refused (the host refuses input right after a Stop): kept, with the log line, and
+  // retried at the next answered turn end (entry 22).
+  expect(h.plain().slice(-1)).toEqual([`log:auto-compact: wake not sent: ${STOPPED}; retrying at the end of the next turn`])
+  await $.turn.complete(end('done', 'u1'))
+  await h.clock.settle()
+  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  one(h, { kind: 'send', what: 'wake', result: 'started' })
 })

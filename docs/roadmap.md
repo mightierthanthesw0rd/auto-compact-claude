@@ -22,6 +22,8 @@ Work the plugin may take on later. Each entry says what the problem is, what is 
 
 **Decided for now.** No timed retry. Of the cases above, only the first two would succeed on a timer, and both already resolve at the next turn end. The case that leaves the session stuck, a refusal after a Stop, cannot succeed on any timer: the host refuses until the person types, and when the person types, the existing retry runs. A timer would add retries that fail and log noise without unsticking anything that is stuck today.
 
+**Update, 2026-12-16.** The sub-case where a turn *is* running when the compaction is refused, and that turn then ends without an answer (`aborted`, `refusal` or `error`), is now handled: the run settles to BACKOFF with a toast instead of staying COMPACTING (`docs/deviations.md`, entry 24). The case this entry is about — a refusal while nothing is running — remains open here: the retry still waits for the next main-agent turn end that is an answer.
+
 **What would start the work.** Any of:
 - the host adds a way to tell why a compaction was refused (a reason code rather than a message to match), so the plugin can tell a refusal that will clear soon from one that will not;
 - a live run shows a refusal, while no turn is running, that a later try would have fixed;

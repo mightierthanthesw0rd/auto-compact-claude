@@ -80,9 +80,10 @@ function debug($: Api, line: () => string): void {
 // `seen` gets the effects before any runs, so a caller learns them even if one then throws.
 // The band's paused line is drawn from the stored state (docs/deviations.md entry 23), which no atom write
 // follows, so a change to it asks the band to draw again.
-// Review M4: once an effect throws, the rest are skipped except a replay (submitUser), whose text the
-// stored state no longer holds, and the wake (submitWake, entry 22), whose flag the stored state has cleared;
-// then the first error goes to the caller's error path.
+// Review M4: once an effect throws, the rest are skipped except a replay (submitUser) or a restore
+// after a Stop (restoreHeld, entry 24), whose texts the stored state no longer holds, and the wake
+// (submitWake, entry 22), whose flag the stored state has cleared; then the first error goes to the
+// caller's error path.
 async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void): Promise<Effect[]> {
   const before = current
   const r = reduce(current, event, cfg)
@@ -227,8 +228,9 @@ function wakeNotSent($: Api, why: string): void {
   }
 }
 
-// A failed replay must not lose Alden's text (ruling R21): it is toasted, and put back in the prompt
-// box when the box is empty (review M2), before the error path runs.
+// A failed replay must not lose Alden's text (ruling R21): it is put back in the prompt box (appended
+// after any draft already there, or left alone if already present) and toasted with the outcome, before
+// the error path runs.
 // A refused submit resolves `{ drop: reason }` instead of rejecting (PromptSubmitResult, decision 53):
 // the ask's drop is the reducer's to settle (`ask.dropped`); a replay's drop is only reported, as a
 // rejection's toast is, but it is not a handler error (no state changes).
@@ -237,12 +239,20 @@ function wakeNotSent($: Api, why: string): void {
 // with no retry. Neither changes the prompt box (nobody typed the wake).
 function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; asUser?: true }, wakeId = 0): void {
   const notDelivered = async (): Promise<void> => {
+    const outcome = await putHeldInBox($, input.text)
+    const toast =
+      outcome === 'restored'
+        ? 'Held message not delivered; put back in the prompt box.'
+        : outcome === 'appended'
+          ? 'Held message not delivered; added to the prompt box after your text.'
+          : outcome === 'present'
+            ? 'Held message not delivered; already in the prompt box.'
+            : `Held message not delivered; could not restore: ${first60(input.text)}`
     try {
-      $.ui.toast(`Held message not delivered: ${first60(input.text)}`)
+      $.ui.toast(toast)
     } catch {
       // The error path (or the log line) still reports it.
     }
-    await restoreHeld($, input.text)
   }
   const failed = async (err: unknown): Promise<void> => {
     debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'failed', why: message(err) }))
@@ -286,23 +296,60 @@ function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; as
   }
 }
 
-// Review M2: the toast shows only the first 60 characters, so an undelivered replay's full text goes
-// back in the prompt box when the box is empty; text already there is Alden's and is left alone.
-// Never throws: a failure is one log line.
-async function restoreHeld($: Api, text: string): Promise<void> {
+type RestoreOutcome = 'restored' | 'appended' | 'present' | 'failed'
+
+// Review M2, entry 24: never lose an undelivered or Stop-restored held message. An empty box gets it
+// directly (mode 'replace'); a box that already contains it is left alone so it is not doubled; a box
+// holding other text gets it appended after a blank line (mode 'append') so Alden's draft is never
+// replaced. Never throws: a failure is one log line, and message text stays out of debug and log lines.
+async function putHeldInBox($: Api, text: string): Promise<RestoreOutcome> {
   let empty: boolean | undefined
+  let present: boolean | undefined
   let filled: boolean | undefined
   try {
-    empty = (await $.prompt.read()).text === ''
-    if (empty) filled = (await $.prompt.fill({ text, mode: 'replace' })).isFilled
-    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, filled }))
+    const current = (await $.prompt.read()).text
+    empty = current === ''
+    if (empty) {
+      filled = (await $.prompt.fill({ text, mode: 'replace' })).isFilled
+    } else if (current.includes(text)) {
+      present = true
+    } else {
+      filled = (await $.prompt.fill({ text: '\n\n' + text, mode: 'append' })).isFilled
+    }
+    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, present, filled }))
+    if (present) return 'present'
+    if (filled === true) return empty ? 'restored' : 'appended'
+    return 'failed'
   } catch (err) {
-    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, filled, err: message(err) }))
+    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, present, filled, err: message(err) }))
     try {
       $.ui.log(`auto-compact: held message not put back in the prompt box: ${message(err)}`)
     } catch {
       // Nothing more can be reported.
     }
+    return 'failed'
+  }
+}
+
+// Entry 24: a blocked turn ended stopped (aborted) while a compaction was rejected, with prompts held:
+// after a Stop the host refuses even asUser submits ("the session was stopped and nobody has sent
+// input since"), so the held text goes back in the prompt box (appended after any draft already there,
+// or left alone if already present) instead of being sent, and one outcome-aware toast says what
+// happened. Never throws; message text stays out of the debug and log lines.
+async function restoreHeldAfterStop($: Api, text: string): Promise<void> {
+  const outcome = await putHeldInBox($, text)
+  const toast =
+    outcome === 'restored'
+      ? 'Auto-compact: not compacting (turn stopped); held message put back in the prompt box.'
+      : outcome === 'appended'
+        ? 'Auto-compact: not compacting (turn stopped); held message added to the prompt box after your text.'
+        : outcome === 'present'
+          ? 'Auto-compact: not compacting (turn stopped); held message is already in the prompt box.'
+          : `Auto-compact: not compacting (turn stopped); could not restore held message: ${first60(text)}`
+  try {
+    $.ui.toast(toast)
+  } catch {
+    // The debug and log lines still report it.
   }
 }
 
@@ -422,6 +469,11 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
     }
     case 'submitUser':
       submitUser($, effect.text)
+      return
+    case 'restoreHeld':
+      // Entry 24: after a Stop the host refuses even asUser submits, so the held text goes back in the
+      // prompt box. Awaited inline, so the box is filled before a later wake's 0 ms timer is set.
+      await restoreHeldAfterStop($, effect.text)
       return
     case 'submitWake':
       submitWake($, effect.id)

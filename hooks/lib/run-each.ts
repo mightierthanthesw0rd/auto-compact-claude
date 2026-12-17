@@ -19,8 +19,9 @@ export async function runEach<T>(items: readonly T[], run: (item: T) => Promise<
 }
 
 // What dispatch (hooks/register.ts) still runs after an effect throws (review M4): the replay (submitUser), whose
-// text the stored state no longer holds, and the wake (submitWake, docs/deviations.md entry 22), whose flag it has
+// text the stored state no longer holds, the restore of held prompts after a Stop (restoreHeld, docs/deviations.md
+// entry 24), which clears state.held just like submitUser, and the wake (submitWake, entry 22), whose flag it has
 // cleared. Anything else would be lost silently.
 export function keptAfterError(effect: { type: string }): boolean {
-  return effect.type === 'submitUser' || effect.type === 'submitWake'
+  return effect.type === 'submitUser' || effect.type === 'restoreHeld' || effect.type === 'submitWake'
 }
