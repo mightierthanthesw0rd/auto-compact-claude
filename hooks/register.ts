@@ -80,9 +80,10 @@ function debug($: Api, line: () => string): void {
 // `seen` gets the effects before any runs, so a caller learns them even if one then throws.
 // The band's paused line is drawn from the stored state (docs/deviations.md entry 23), which no atom write
 // follows, so a change to it asks the band to draw again.
-// Review M4: once an effect throws, the rest are skipped except a replay (submitUser), whose text the
-// stored state no longer holds, and the wake (submitWake, entry 22), whose flag the stored state has cleared;
-// then the first error goes to the caller's error path.
+// Review M4: once an effect throws, the rest are skipped except a replay (submitUser) or a restore
+// after a Stop (restoreHeld, entry 24), whose texts the stored state no longer holds, and the wake
+// (submitWake, entry 22), whose flag the stored state has cleared; then the first error goes to the
+// caller's error path.
 async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void): Promise<Effect[]> {
   const before = current
   const r = reduce(current, event, cfg)
@@ -306,6 +307,39 @@ async function restoreHeld($: Api, text: string): Promise<void> {
   }
 }
 
+// Entry 24: a blocked turn ended stopped (aborted) while a compaction was rejected, with prompts held:
+// after a Stop the host refuses even asUser submits ("the session was stopped and nobody has sent
+// input since"), so the held text goes back in the prompt box instead of being sent, and one
+// outcome-aware toast says what happened. A box already holding text is Alden's and is left alone.
+// Never throws; message text stays out of the debug and log lines.
+async function restoreHeldAfterStop($: Api, text: string): Promise<void> {
+  let empty: boolean | undefined
+  let filled: boolean | undefined
+  try {
+    empty = (await $.prompt.read()).text === ''
+    if (empty) filled = (await $.prompt.fill({ text, mode: 'replace' })).isFilled
+    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, filled }))
+  } catch (err) {
+    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, filled, err: message(err) }))
+    try {
+      $.ui.log(`auto-compact: held message not put back in the prompt box: ${message(err)}`)
+    } catch {
+      // Nothing more can be reported.
+    }
+  }
+  const outcome =
+    empty === true && filled === true
+      ? 'Auto-compact: not compacting (turn stopped); held message put back in the prompt box.'
+      : empty === false
+        ? `Auto-compact: not compacting (turn stopped); held message not restored (prompt box in use): ${first60(text)}`
+        : `Auto-compact: not compacting (turn stopped); could not restore held message: ${first60(text)}`
+  try {
+    $.ui.toast(outcome)
+  } catch {
+    // The debug and log lines still report it.
+  }
+}
+
 // Decision 38: a dropped prompt's text can stay in (or be put back into) the prompt box, and would
 // then go out twice. Once the drop has been processed, the box is emptied if it still holds exactly
 // the held text; anything else there is Alden's and is left alone. Deferred to a 0 ms timer so the
@@ -422,6 +456,11 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
     }
     case 'submitUser':
       submitUser($, effect.text)
+      return
+    case 'restoreHeld':
+      // Entry 24: after a Stop the host refuses even asUser submits, so the held text goes back in the
+      // prompt box. Awaited inline, so the box is filled before a later wake's 0 ms timer is set.
+      await restoreHeldAfterStop($, effect.text)
       return
     case 'submitWake':
       submitWake($, effect.id)

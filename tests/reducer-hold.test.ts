@@ -209,9 +209,11 @@ test('a prompt typed over the forced ask 2 joins held; on the forced fallback fa
   expect(r.effects).toEqual([CLEAR_BANNER, toast('Forced handoff failed twice; not compacting: no handoff file is known for this session'), USER('a\n\nb')])
 })
 test('ask.dropped on the forced ask 2: BACKOFF, then one submitUser with everything held across ask 1 and ask 2 (docs/deviations.md entry 24; decision 53)', () => {
-  // The forced re-ask (attempt 2) is out, its turn not started; the prompts held earlier in the run
-  // waited through it, and the drop's settle replays them all.
-  const r = reduce(forced({ askAttempts: 2, held: ['a', 'b'] }), { type: 'ask.dropped', reason: 'blocked', nowMs: 7000 }, CFG)
+  // Ask 1's turn ends on a bad path: the re-ask (attempt 2) goes out, its turn not started yet, and the
+  // prompts held earlier in the run wait through it. The engine refuses the re-ask: the drop's settle replays them all.
+  const s = reduce(forced({ askTurnId: 'a1', held: ['a', 'b'] }), end(320000, { answer: READY_BAD }), CFG).state
+  expect(s).toMatchObject({ phase: 'ASKING', askAttempts: 2, askTurnId: null, held: ['a', 'b'] })
+  const r = reduce(s, { type: 'ask.dropped', reason: 'blocked', nowMs: 7000 }, CFG)
   expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [] })
   expect(users(r.effects)).toEqual([USER('a\n\nb')]); expect(r.effects.at(-1)).toEqual(USER('a\n\nb'))
 })

@@ -64,6 +64,7 @@ export type Effect =
   | { type: 'reply'; text: string }
   | { type: 'holdPrompt' }                                     // drop the prompt being submitted: it is held (decision 35)
   | { type: 'submitUser'; text: string }                       // replay held prompts as Alden's own message (decision 35)
+  | { type: 'restoreHeld'; text: string }                      // after a Stop, put the held prompts back in the prompt box (docs/deviations.md entry 24)
   | { type: 'submitWake'; id: number }                         // the wake after a run, as the plugin's own message (entry 22)
 
 const DEFAULTS: Config = {
@@ -176,8 +177,9 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 //   0. A main-agent turn end that is not an answer, while COMPACTING with compact 'rejected' (the
 //      engine refused the compaction because a turn ran, and that turn then ended without an answer:
 //      a Stop, a refusal or an error): the run ends with no compaction, settle(BACKOFF), one toast,
-//      and the held prompts and a due wake go out as at any run end. Not a failed compaction:
-//      compactFailures and failures are untouched (docs/deviations.md entry 24).
+//      and the held prompts and a due wake go out as at any run end. An aborted end with held
+//      prompts instead settles without the toast and restores them to the prompt box (entry 24).
+//      Not a failed compaction: compactFailures and failures are untouched (docs/deviations.md entry 24).
 //   1. Ignore turn ends that are not from the main agent or are not answers; these return the input
 //      state untouched. A missing token count never blocks marker handling in any phase; it only
 //      skips the WATCH token gate and the BACKOFF threshold check (spec 8, 4.13, 4.15).
@@ -195,8 +197,8 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 //      failed attempt in forced mode); BACKOFF counts turns and may re-ask; WATCH runs the Task 3
 //      token gate.
 // Decision 35: a main-agent turn end while askTurnId is set is the ask turn's end (any reason). It
-// clears askTurnId, and releases the held prompts unless the run is now COMPACTING (they are then
-// released when that run ends, through settle). The wake, if due, goes out with them (entry 22), whatever
+// clears askTurnId, and releases the held prompts unless the run is now COMPACTING, or the result
+// sends the forced re-ask (they are then released when that run ends, through settle). The wake, if due, goes out with them (entry 22), whatever
 // the ask turn's ending: an answer, `error`, `refusal`, or `aborted` (a Stop or another cancellation) alike.
 // A wake the host refused (onWakeRefused) is held (`wakeHold`) until a main-agent turn ends not `aborted`: after a
 // person's Stop the host refuses input until they send some, and such a turn end shows it took input again. That
@@ -224,8 +226,12 @@ function onTurnComplete(
   if (base.askTurnId === null) {
     const r = onTurnEnd(base, e, cfg)
     // Entry 22: the retry of a refused wake, now that the hold is off. Only when it can go now: called while
-    // COMPACTING, release would replay held prompts before the compaction.
-    const retry = r.state.wake && r.state.wakeRetry && !r.state.wakeHold && r.state.phase !== 'COMPACTING'
+    // COMPACTING, release would replay held prompts before the compaction. And not while a forced re-ask is
+    // pending with held prompts (ASKING with held non-empty, entry 24): then neither the held prompts nor
+    // the retry go out on an unrelated turn end — both wait until the second ask's turn or the run ends,
+    // preserving the replay-before-wake order.
+    const retry = r.state.wake && r.state.wakeRetry && !r.state.wakeHold && r.state.phase !== 'COMPACTING' &&
+      !(r.state.phase === 'ASKING' && r.state.held.length > 0)
     return retry ? release(r) : r
   }
   const r = onTurnEnd({ ...base, askTurnId: null }, e, cfg)
@@ -239,6 +245,14 @@ function onTurnEnd(
 ): Result {
   // 0.
   if (e.isMainAgent && e.reason !== 'answer' && state.phase === 'COMPACTING' && state.compact === 'rejected') {
+    // Entry 24: after a Stop the host refuses even asUser submits ("the session was stopped and
+    // nobody has sent input since"), so with held prompts the run settles without a toast and the
+    // adapter puts them back in the prompt box (one outcome-aware toast there), not sends them.
+    // Every aborted end is treated alike, as in entry 22: turn.complete does not tell a person's
+    // Stop from another plugin's `$.turn.abort`.
+    if (e.reason === 'aborted' && state.held.length > 0) {
+      return settle(state, 'BACKOFF', { nowMs: e.nowMs, restoreHeld: true })
+    }
     return settle(state, 'BACKOFF', {
       nowMs: e.nowMs,
       effects: [{ type: 'toast', text: `Auto-compact: not compacting; a turn ended (${e.reason}) before the compaction could run` }],
@@ -410,6 +424,7 @@ type SettleOpts = {
   effects?: Effect[]      // the case's own toast, log or reply, after the lead effects
   clearUi?: boolean       // always lead with cancelTimers and banner null (handler.error, pause, reset)
   compacted?: boolean     // a compaction succeeded: re-arm the loop guard
+  restoreHeld?: boolean   // the held prompts go back in the prompt box, not out as a message (entry 24)
 }
 
 // The one place a run ends (R10, R11): compaction success or skip, a not-now, the second
@@ -445,13 +460,15 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
     backoff: phase === 'BACKOFF' ? { sinceMs: opts.nowMs ?? 0, turns: 0 } : null,
   }
   if (opts.compacted) next.guard = { baseline: null }
-  return release({ state: next, effects: [...lead, ...(opts.effects ?? [])] })
+  return release({ state: next, effects: [...lead, ...(opts.effects ?? [])] }, opts.restoreHeld === true)
 }
 
 // Decision 35: the held prompts, if any, go out as one message (blank line between, in order) after
 // the result's own effects, and the list is cleared. Not when the result sends the forced re-ask:
 // then they wait through it, and go out when the run ends, together with anything typed over the
-// second ask turn or in its wait (docs/deviations.md entry 24).
+// second ask turn or in its wait (docs/deviations.md entry 24). `restoreHeld` (settle opts) emits a
+// restoreHeld effect instead: after a Stop the host refuses even asUser submits, so the adapter puts
+// the text back in the prompt box (entry 24).
 // Entry 22: then the wake, if a message was delivered into the ask turn, once nothing else will start a turn for it:
 // the ask turn is over (a later delivery into it would need a second wake), the run is neither compacting (a turn
 // would block the compact call; the run's end releases it) nor counting down (the wake's turn start would cancel
@@ -460,11 +477,11 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
 // both, but gets a wake of its own if the first already went out at the first ask turn's end), and
 // no refusal holds it (`wakeHold`, onTurnComplete). After the replay, so the user's own words come first and the
 // wake's turn sees them. Each wake gets the next id. One wake covers every message that arrived before it went out.
-function release(r: Result): Result {
+function release(r: Result, restoreHeld = false): Result {
   let { state, effects } = r
   const reasking = effects.some(x => x.type === 'submitAsk')
   if (state.held.length > 0 && !reasking) {
-    effects = [...effects, { type: 'submitUser', text: state.held.join('\n\n') }]
+    effects = [...effects, { type: restoreHeld ? 'restoreHeld' : 'submitUser', text: state.held.join('\n\n') }]
     state = { ...state, held: [] }
   }
   const due = state.wake && !state.wakeHold && state.askTurnId === null && state.phase !== 'COMPACTING' &&

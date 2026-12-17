@@ -153,17 +153,24 @@ test('COMPACTING rejected, answer turn end still reschedules (step 3a unchanged,
   expect(r.effects).toEqual([SCHEDULE])
 })
 test('COMPACTING rejected, non-answer turn end with held prompts and a pending wake: the replay goes first, then the wake (docs/deviations.md entries 22, 24)', () => {
-  for (const reason of ['error', 'aborted'] as const) {
+  for (const reason of ['error', 'refusal'] as const) {
     const r = reduce(compacting('rejected', { rejections: 1, held: ['a'], wake: true }), end(200000, { reason }), CFG)
     expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [], wake: false })
     expect(r.effects).toEqual([CLEAR_BANNER, TURN_ENDED(reason), USER('a'), { type: 'submitWake', id: 1 }])
   }
 })
-test('COMPACTING rejected, Stop (aborted) with a refused, held wake: the run settles and the held go out, but no wake (docs/deviations.md entries 22, 24)', () => {
+test('COMPACTING rejected, Stop (aborted) with held prompts: the held go back in the prompt box — no step-0 toast, no replay — and a due wake follows (docs/deviations.md entries 22, 24)', () => {
+  for (const held of [['a'], ['a', 'b']] as const) {
+    const r = reduce(compacting('rejected', { rejections: 1, held: [...held], wake: true }), end(200000, { reason: 'aborted' }), CFG)
+    expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [], wake: false })
+    expect(r.effects).toEqual([CLEAR_BANNER, { type: 'restoreHeld', text: held.join('\n\n') }, { type: 'submitWake', id: 1 }])
+  }
+})
+test('COMPACTING rejected, Stop (aborted) with a refused, held wake: the run settles, the held go back in the prompt box, and no wake (docs/deviations.md entries 22, 24)', () => {
   const s = compacting('rejected', { rejections: 1, held: ['a'], wake: true, wakeRetry: true, wakeHold: true })
   const r = reduce(s, end(200000, { reason: 'aborted' }), CFG)
   expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [], wake: true, wakeRetry: true, wakeHold: true })
-  expect(r.effects).toEqual([CLEAR_BANNER, TURN_ENDED('aborted'), USER('a')])
+  expect(r.effects).toEqual([CLEAR_BANNER, { type: 'restoreHeld', text: 'a' }])
 })
 test('rejected, retry, rejected again: rejections climb across the retry (ref 1.6 step 3a, 1.7.4)', () => {
   let s = reduce(scheduled(), rejected(), CFG).state
