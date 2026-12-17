@@ -1,4 +1,5 @@
 import { test, expect } from 'claude-code/testing'
+import { describeDelivery } from '../hooks/lib/ask'
 import { reduce, initialState } from '../hooks/lib/reducer'
 import type { Effect, Event, State } from '../hooks/lib/reducer'
 import { CFG, end, at } from './helpers'
@@ -101,10 +102,11 @@ for (const [name, over] of [
   test(`prompt over the ask turn ${name}: passes (ref 1.10 "all of", 1.18 "prompt.submit otherwise | passes")`, () => {
     const s = asking({ askTurnId: 'a1' })
     const e = submit('hi', { turnId: 'a1', ...over })
-    // Not held. A delivery not from the composer is consumed by the ask turn, so it only sets the wake (docs/deviations.md entry 22).
+    // Not held. A delivery not from the composer is consumed by the ask turn, so it sets the wake and joins
+    // the wake's list with its line (docs/deviations.md entries 22, 25).
     if (name === 'not from the composer') {
       const r = reduce(s, e, CFG)
-      expect(r.state).toEqual({ ...s, wake: true }); expect(r.effects).toEqual([])
+      expect(r.state).toEqual({ ...s, wake: true, missed: [describeDelivery('hi')] }); expect(r.effects).toEqual([])
     } else expectPass(s, e)
   })
 }
@@ -196,7 +198,7 @@ test('a prompt typed over the forced ask 2 joins held; on the compaction success
   s = reduce(s, check(true), CFG).state
   const r = reduce(s, done(), CFG)
   expect(r.state.held).toEqual([])
-  expect(r.effects).toEqual([CLEAR_BANNER, toast('Auto-compacted 61200 -> 9800'), USER('a\n\nb'), { type: 'submitWake', id: 1 }])
+  expect(r.effects).toEqual([CLEAR_BANNER, toast('Auto-compacted 61200 -> 9800'), USER('a\n\nb'), { type: 'submitWake', id: 1, missed: [] }])
 })
 test('a prompt typed over the forced ask 2 joins held; on the forced fallback failure one submitUser replays both after the failure toast (docs/deviations.md entry 24)', () => {
   let s = reduce(forced({ askTurnId: 'a1', held: ['a'] }), end(320000, { answer: READY_BAD }), CFG).state
@@ -220,7 +222,7 @@ test('ask.dropped on the forced ask 2: BACKOFF, then one submitUser with everyth
 test('first marker-less ask turn end in normal mode: the held prompts and the wake still go out, unchanged (docs/deviations.md entry 24)', () => {
   const r = reduce(asking({ askTurnId: 'a1', held: ['a'], wake: true }), end(200000), CFG)
   expect(r.state).toMatchObject({ phase: 'ASKING', noMarkerTurns: 1, askTurnId: null, held: [], wake: false })
-  expect(r.effects).toEqual([USER('a'), { type: 'submitWake', id: 1 }])
+  expect(r.effects).toEqual([USER('a'), { type: 'submitWake', id: 1, missed: [] }])
 })
 test('forced failure, no known path: BACKOFF, none toast, then submitUser (ref 1.10, 1.9 item 3, B.4; docs/deviations.md entry 18)', () => {
   const r = reduce(forced({ askAttempts: 2, askTurnId: 'a1', held: ['a'] }), end(320000, { answer: READY_BAD }), CFG)

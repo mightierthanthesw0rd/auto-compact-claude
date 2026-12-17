@@ -1,3 +1,4 @@
+import { describeDelivery, type DeliveryOrigin } from './ask'
 import { ASK_TAG, BANNER_COMPACTING, COMPACT_DELAY_MS, LOOP_GUARD_TOKENS, PAUSED_TOAST_STEP_TOKENS, bannerCountdown, bannerPaused, pausedReminder } from './constants'
 import { isHandoffPath, parseMarkers } from './markers'
 
@@ -31,6 +32,8 @@ export type State = {
   wakeHold: boolean             // that refusal stands until a main-agent turn ends not aborted (the host takes input again); held till then (entry 22)
   wakeSeq: number               // the id of the last wake sent; never reset, so a late refusal names a wake that is still current or not (entry 22)
   wakeOut: boolean              // wake `wakeSeq` awaits the host's answer: cleared by its answer or a reset, so a late refusal is ignored (entry 22)
+  missed: string[]              // one line per delivery consumed by ask turns, in arrival order; the next wake lists them (entry 25)
+  wakeMissed: string[]          // what the wake now out listed, kept until the host takes it, so a refusal's retry carries the same list (entry 25)
   pausedToastStep: number       // the highest reminder step toasted in this pause, 0 for none; re-armed below soft, by resume and reset (entry 23)
   pauseCause: string | null     // what an automatic pause was for, shown in the band line; null for the user's pause (entry 23)
 }
@@ -44,7 +47,7 @@ export type Event =
   | { type: 'command.now'; nowMs: number; focus?: string; tokens?: number }
   | { type: 'command.pause' }
   | { type: 'turn.start'; isMainAgent: boolean; text: string; turnId: string; nowMs: number }   // cancels a countdown (decision 41); clears the memory band unless it is a plugi
-  | { type: 'prompt.submit'; text: string; turnId?: string; fromComposer: boolean; isCommand: boolean; hasAttachments: boolean; isMeta: boolean; fromSelf: boolean }   // a prompt ab
+  | { type: 'prompt.submit'; text: string; turnId?: string; fromComposer: boolean; isCommand: boolean; hasAttachments: boolean; isMeta: boolean; fromSelf: boolean; origin?: DeliveryOrigin }   // a prompt ab
   | { type: 'ask.dropped'; reason: string; nowMs: number }   // the engine refused the ask: `$.prompt.submit` resolved `{ drop }` (decision 53)
   | { type: 'wake.refused'; id: number; reason: string }   // the engine refused wake `id`: `$.prompt.submit` resolved `{ drop }` (entry 22)
   | { type: 'wake.sent'; id: number }                       // the engine took wake `id` (entry 22)
@@ -66,7 +69,7 @@ export type Effect =
   | { type: 'holdPrompt' }                                     // drop the prompt being submitted: it is held (decision 35)
   | { type: 'submitUser'; text: string }                       // replay held prompts as Alden's own message (decision 35)
   | { type: 'restoreHeld'; text: string }                      // after a Stop, put the held prompts back in the prompt box (docs/deviations.md entry 24)
-  | { type: 'submitWake'; id: number }                         // the wake after a run, as the plugin's own message (entry 22)
+  | { type: 'submitWake'; id: number; missed: string[] }       // the wake after a run, as the plugin's own message, listing what it follows up (entries 22, 25)
 
 const DEFAULTS: Config = {
   softThreshold: 200_000,
@@ -105,6 +108,8 @@ export function initialState(): State {
     wakeHold: false,
     wakeSeq: 0,
     wakeOut: false,
+    missed: [],
+    wakeMissed: [],
     pausedToastStep: 0,
     pauseCause: null,
   }
@@ -467,6 +472,19 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
   return release({ state: next, effects: [...lead, ...(opts.effects ?? [])] }, opts.restoreHeld === true)
 }
 
+// Entry 25: the delivery's line joins the list, in arrival order; a line already there is not added again
+// (the host has been seen delivering one report three times).
+function appendMissed(list: readonly string[], line: string): string[] {
+  return list.includes(line) ? [...list] : [...list, line]
+}
+
+// Entry 25: the arrival-order union — `first`'s lines, then `second`'s lines not already there.
+function mergeMissed(first: readonly string[], second: readonly string[]): string[] {
+  const merged = [...first]
+  for (const line of second) if (!merged.includes(line)) merged.push(line)
+  return merged
+}
+
 // Decision 35: the held prompts, if any, go out as one message (blank line between, in order) after
 // the result's own effects, and the list is cleared. Not when the result sends the forced re-ask:
 // then they wait through it, and go out when the run ends, together with anything typed over the
@@ -492,8 +510,8 @@ function release(r: Result, restoreHeld = false): Result {
     state.phase !== 'COUNTDOWN' && !reasking
   if (due) {
     const id = state.wakeSeq + 1
-    effects = [...effects, { type: 'submitWake', id }]
-    state = { ...state, wake: false, wakeSeq: id, wakeOut: true }
+    effects = [...effects, { type: 'submitWake', id, missed: state.missed }]
+    state = { ...state, wake: false, wakeSeq: id, wakeOut: true, wakeMissed: state.missed, missed: [] }
   }
   return state === r.state ? r : { state, effects }
 }
@@ -663,6 +681,7 @@ function onTurnStart(state: State, e: Extract<Event, { type: 'turn.start' }>): R
 // Entry 22: a prompt that passes into the ask turn and was not typed at the prompt (a background task's notice, a
 // subagent's report, another plugin's message) is consumed there unhandled, so it sets `wake`. Not counted: anything
 // from the composer (a person is there), a command (it runs in a turn of its own), and this plugin's own prompts.
+// Entry 25: the consumed delivery's line (describeDelivery) also joins `missed`, the list the next wake carries.
 function onPromptSubmit(state: State, e: Extract<Event, { type: 'prompt.submit' }>): Result {
   // extended hold (docs/deviations.md)
   const plain = e.fromComposer && !e.isCommand && !e.hasAttachments && !e.isMeta
@@ -671,8 +690,13 @@ function onPromptSubmit(state: State, e: Extract<Event, { type: 'prompt.submit' 
   const hold = plain && (overAsk || inWait)
   if (!hold) {
     const consumed = overAsk && !e.fromComposer && !e.isCommand && !e.fromSelf
+    if (!consumed) return { state, effects: [] }
+    // Entry 25: the delivery's line joins the next wake's list, even when a wake is already pending.
+    const missed = appendMissed(state.missed, describeDelivery(e.text, e.origin))
     // A new delivery after the last wake went out starts a fresh wake (not a retry).
-    return { state: consumed && !state.wake ? { ...state, wake: true, wakeRetry: false, wakeHold: false } : state, effects: [] }
+    return state.wake
+      ? { state: { ...state, missed }, effects: [] }
+      : { state: { ...state, wake: true, wakeRetry: false, wakeHold: false, missed }, effects: [] }
   }
   return {
     state: { ...state, held: [...state.held, e.text] },
@@ -818,7 +842,7 @@ function onReset(state: State): Result {
     type: 'toast',
     text: `Held message discarded (session changed): ${first60(text)}`,
   }))
-  const cleared: State = { ...state, askTurnId: null, askPending: false, held: [], dropNoticed: false, wake: false, wakeRetry: false, wakeHold: false, wakeOut: false, pausedToastStep: 0 }
+  const cleared: State = { ...state, askTurnId: null, askPending: false, held: [], dropNoticed: false, wake: false, wakeRetry: false, wakeHold: false, wakeOut: false, missed: [], wakeMissed: [], pausedToastStep: 0 }
   if (state.phase === 'PAUSED' && !state.returnToPaused) return { state: cleared, effects: discard }
   const settled = settle(cleared, 'WATCH', { clearUi: true })
   const effects: Effect[] = [...settled.effects]
@@ -831,22 +855,26 @@ function onReset(state: State): Result {
 // latest wake, sent in this session, counts (`wakeSeq`, `wakeOut`); anything else is stale and changes nothing.
 // - The first refusal keeps the wake (`wake` true again, `wakeRetry` and `wakeHold` set) for one retry once a
 //   main-agent turn ends not aborted (onTurnComplete). A log line only: a "not sent" toast would be wrong for a
-//   wake that is about to go again.
-// - The retry refused too: give up, with the toast and log line of a refused wake (decision 2).
+//   wake that is about to go again. The list the refused wake carried comes back into `missed` (entry 25).
+// - The retry refused too: give up, with the toast and log line of a refused wake (decision 2); the log line
+//   carries the count of missed deliveries, never their text (entry 25).
 // - A wake already due again (a new delivery since): it becomes the retry, so it also waits for that moment.
 function onWakeRefused(state: State, e: Extract<Event, { type: 'wake.refused' }>): Result {
   if (e.id !== state.wakeSeq || !state.wakeOut) return { state, effects: [] }
   if (state.wakeRetry && !state.wake) {
+    // Give up. The log line carries the count of missed deliveries, never their text (entry 25).
     return {
-      state: { ...state, wakeRetry: false, wakeHold: false, wakeOut: false },
+      state: { ...state, wakeRetry: false, wakeHold: false, wakeOut: false, wakeMissed: [] },
       effects: [
         { type: 'toast', text: `Auto-compact: wake not sent: ${e.reason}. A message that arrived during the handoff may still need handling.` },
-        { type: 'log', text: `auto-compact: wake not sent: ${e.reason}` },
+        { type: 'log', text: `auto-compact: wake not sent: ${e.reason} (${state.wakeMissed.length} missed)` },
       ],
     }
   }
+  // Entry 25: the refused wake's list comes back into `missed`, ahead of anything that arrived since, so the
+  // retry lists everything; `wakeMissed` clears because nothing is out any more.
   return {
-    state: { ...state, wake: true, wakeRetry: true, wakeHold: true, wakeOut: false },
+    state: { ...state, wake: true, wakeRetry: true, wakeHold: true, wakeOut: false, missed: mergeMissed(state.wakeMissed, state.missed), wakeMissed: [] },
     effects: [{ type: 'log', text: `auto-compact: wake not sent: ${e.reason}; retrying at the end of the next turn` }],
   }
 }
@@ -855,5 +883,5 @@ function onWakeRefused(state: State, e: Extract<Event, { type: 'wake.refused' }>
 // the debug line stops showing it as out or as a retry. Only the latest wake still awaiting an answer counts.
 function onWakeSent(state: State, e: Extract<Event, { type: 'wake.sent' }>): Result {
   if (e.id !== state.wakeSeq || !state.wakeOut) return { state, effects: [] }
-  return { state: { ...state, wakeOut: false, wakeRetry: false }, effects: [] }
+  return { state: { ...state, wakeOut: false, wakeRetry: false, wakeMissed: [] }, effects: [] }
 }

@@ -214,9 +214,10 @@ function submitUser($: Api, text: string): void {
 
 // The wake after a run (docs/deviations.md entry 22): framed as this plugin's message, never asUser, so it carries
 // none of the user's authority. Sent the same way as the ask and the replay, after them when they go out together.
-// `id` names this wake to the reducer if the host refuses it (`wake.refused`).
-function submitWake($: Api, id: number): void {
-  $.clock.after(0, () => send($, 'wake', { text: buildWake() }, id))
+// `id` names this wake to the reducer if the host refuses it (`wake.refused`); `missed` are the delivery lines it
+// lists (entry 25).
+function submitWake($: Api, id: number, missed: readonly string[]): void {
+  $.clock.after(0, () => send($, 'wake', { text: buildWake(missed) }, id))
 }
 
 // A wake that failed (the submit rejected): the session may sit idle with a message unhandled, so the person is told.
@@ -382,11 +383,17 @@ async function clearHeld($: Api, text: string): Promise<void> {
 }
 
 // Decision 35, extended hold (docs/deviations.md): the reducer decides whether a prompt is held (over the ask turn, or in the wait before the compact call); true when it was (the hook then drops it).
+// Entry 25: the delivery's origin goes to the reducer with the prompt, so a consumed delivery's line can name
+// its sender (a plugin's name, a channel's server); the engine attests the origin, the reducer never guesses it.
 async function screenPrompt(
   $: Api,
-  e: { text: string; turnId?: string; origin: { kind: string; name?: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
+  e: { text: string; turnId?: string; origin: { kind: string; name?: string; server?: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
 ): Promise<boolean> {
   let held = false
+  // Entry 25: an empty or whitespace-only name is a missing one, so it is left off the origin (describeDelivery
+  // then names the line by the generic wording, not by a bare `Plugin: "..."`).
+  const rawName = e.origin.kind === 'plugin' ? e.origin.name : e.origin.kind === 'channel' ? e.origin.server : undefined
+  const originName = rawName?.trim()
   try {
     await dispatch(
       $,
@@ -400,6 +407,7 @@ async function screenPrompt(
         isMeta: e.isMeta === true,
         // The wake after a run (entry 22): this plugin's own prompts (ask, replay, wake) are never a delivery.
         fromSelf: e.origin.kind === 'plugin' && e.origin.name === PLUGIN_NAME,
+        origin: originName === undefined || originName === '' ? { kind: e.origin.kind } : { kind: e.origin.kind, name: originName },
       },
       effects => {
         held = effects.some(x => x.type === 'holdPrompt')
@@ -476,7 +484,7 @@ async function runEffect($: Api, effect: Effect): Promise<void> {
       await restoreHeldAfterStop($, effect.text)
       return
     case 'submitWake':
-      submitWake($, effect.id)
+      submitWake($, effect.id, effect.missed)
       return
     case 'holdPrompt':
     case 'reply':

@@ -32,7 +32,7 @@ test('keptAfterError: dispatch keeps the replay and the wake after a throw, and 
     { type: 'banner', text: null },
     { type: 'toast', text: 'Auto-compacted 1 -> 0' },
     { type: 'submitUser', text: 'held' },
-    { type: 'submitWake', id: 1 },
+    { type: 'submitWake', id: 1, missed: [] },
   ]
   const ran: string[] = []
   const run = async (e: Effect) => {
@@ -50,7 +50,7 @@ test('keptAfterError: dispatch keeps the restore after a throw, and nothing else
     { type: 'banner', text: null },
     { type: 'toast', text: 'Auto-compact: not compacting; a turn ended (error) before the compaction could run' },
     { type: 'restoreHeld', text: 'held' },
-    { type: 'submitWake', id: 1 },
+    { type: 'submitWake', id: 1, missed: [] },
   ]
   const ran: string[] = []
   const run = async (e: Effect) => {
