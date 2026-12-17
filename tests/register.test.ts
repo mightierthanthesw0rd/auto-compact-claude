@@ -397,7 +397,6 @@ test('t12 a refused compact call is retried at the next main-agent answer turn e
   // The original's own rejection line is gone (docs/deviations.md entry 9).
   expect(h.trace.filter(x => x.includes('compaction rejected'))).toEqual([])
   await $.turn.complete(end('sub', 's1', { agentId: 'a1' }))
-  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
   await h.clock.advance(5_000)
   expect(lines(h, { kind: 'timer', what: 'compact', at: 'set' })).toHaveLength(1)
   expect(h.compacts).toHaveLength(1)
@@ -406,6 +405,23 @@ test('t12 a refused compact call is retried at the next main-agent answer turn e
   await h.clock.advance(1_000)
   expect(h.compacts).toHaveLength(2)
   expect(h.toasts()).toEqual(['Auto-compacted 250000 -> 20000'])
+})
+
+test('t12 an aborted main-agent turn end while COMPACTING rejected settles to BACKOFF with the toast and does not retry compaction (entry 24)', async ($, on) => {
+  const h = host(on, { compact: [new Error('a turn is running')] })
+  await toAskTurn($, h)
+  await toCompaction($, h)
+  one(h, { kind: 'compact', result: 'rejected' })
+  await $.turn.complete(end('', 't2', { reason: 'aborted' }))
+  await h.clock.advance(5_000)
+  expect(h.compacts).toHaveLength(1)
+  expect(h.plain().slice(-2)).toEqual([
+    'banner:null',
+    'toast:Auto-compact: not compacting; a turn ended (aborted) before the compaction could run',
+  ])
+  await $.turn.complete(end('ok', 't3'))
+  await h.clock.advance(5_000)
+  expect(h.compacts).toHaveLength(1)
 })
 
 test('t13 held in the wait before the compact call (design item 9)', async ($, on) => {

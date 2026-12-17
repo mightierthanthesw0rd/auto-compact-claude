@@ -165,15 +165,60 @@ test('no-marker timeout (2nd), normal: BACKOFF, log, then submitUser (ref 1.10, 
   expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [] })
   expect(r.effects).toEqual([CLEAR_BANNER, { type: 'log', text: 'auto-compact: no marker after 2 turn ends; treated as not-now' }, USER('a')])
 })
-test('forced re-ask (attempt 2) from a bad path at the ask turn end: submitAsk then one submitUser (ref 1.10, 1.9 item 1, 2.6.10)', () => {
+test('forced re-ask (attempt 2) from a bad path at the ask turn end: submitAsk, the held prompts wait (ref 1.10, 1.9 item 1, 2.6.10; docs/deviations.md entry 24)', () => {
   const r = reduce(forced({ askTurnId: 'a1', held: ['a'] }), end(320000, { answer: READY_BAD }), CFG)
-  expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, askTurnId: null, held: [] })
-  expect(r.effects).toEqual([reAsk('tests', 320000), USER('a')])
+  expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, askTurnId: null, held: ['a'] })
+  expect(r.effects).toEqual([reAsk('tests', 320000)])
 })
-test('forced re-ask (attempt 2) from the 2nd marker-less turn: submitAsk then submitUser (ref 1.10, 1.9 item 1)', () => {
+test('forced re-ask (attempt 2) from the 2nd marker-less turn: submitAsk, the held prompts wait (ref 1.10, 1.9 item 1; docs/deviations.md entry 24)', () => {
   const r = reduce(forced({ noMarkerTurns: 1, held: ['a'] }), end(320000), CFG)
-  expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, held: [] })
-  expect(r.effects).toEqual([reAsk('tests', 320000), USER('a')])
+  expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, held: ['a'] })
+  expect(r.effects).toEqual([reAsk('tests', 320000)])
+})
+
+// ---------- Held prompts wait through the forced re-ask (docs/deviations.md entry 24) ----------
+test('forced ask 1 ends on a bad path: the re-ask result is released once (onTurnComplete): held stay held, no replay (docs/deviations.md entry 24)', () => {
+  // forcedFailure runs inside onTurnEnd and no longer wraps its re-ask in release; onTurnComplete's
+  // release on the result sees the submitAsk and keeps the held prompts (and a pending wake) waiting.
+  const r = reduce(forced({ askTurnId: 'a1', held: ['a'], wake: true }), end(320000, { answer: READY_BAD }), CFG)
+  expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, noMarkerTurns: 0, compact: 'idle', askTurnId: null, held: ['a'], wake: true })
+  expect(r.effects).toEqual([reAsk('tests', 320000)])
+})
+test('a prompt typed over the forced ask 2 joins held; on the compaction success one submitUser replays both in order, then the wake (docs/deviations.md entry 24)', () => {
+  let s = reduce(forced({ askTurnId: 'a1', held: ['a'], wake: true }), end(320000, { answer: READY_BAD }), CFG).state
+  expect(s).toMatchObject({ phase: 'ASKING', askAttempts: 2, held: ['a'], wake: true })
+  s = reduce(s, askStart('a2', ASK_TEXT), CFG).state
+  expect(s.askTurnId).toBe('a2')
+  const h = reduce(s, overAsk('b', 'a2'), CFG)
+  expectHeld(h, ['a', 'b'], 'b')
+  s = reduce(h.state, end(320000, { answer: READY }), CFG).state
+  expect(s).toMatchObject({ phase: 'COMPACTING', compact: 'verifying', held: ['a', 'b'], wake: true })
+  s = reduce(s, check(true), CFG).state
+  const r = reduce(s, done(), CFG)
+  expect(r.state.held).toEqual([])
+  expect(r.effects).toEqual([CLEAR_BANNER, toast('Auto-compacted 61200 -> 9800'), USER('a\n\nb'), { type: 'submitWake', id: 1 }])
+})
+test('a prompt typed over the forced ask 2 joins held; on the forced fallback failure one submitUser replays both after the failure toast (docs/deviations.md entry 24)', () => {
+  let s = reduce(forced({ askTurnId: 'a1', held: ['a'] }), end(320000, { answer: READY_BAD }), CFG).state
+  s = reduce(s, askStart('a2', ASK_TEXT), CFG).state
+  s = reduce(s, overAsk('b', 'a2'), CFG).state
+  expect(s.held).toEqual(['a', 'b'])
+  // Ask 2's turn ends on a bad path again: the second failed attempt, no known path: the forced fallback fails.
+  const r = reduce(s, end(320000, { answer: READY_BAD }), CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [], compactFailures: 1 })
+  expect(r.effects).toEqual([CLEAR_BANNER, toast('Forced handoff failed twice; not compacting: no handoff file is known for this session'), USER('a\n\nb')])
+})
+test('ask.dropped on the forced ask 2: BACKOFF, then one submitUser with everything held across ask 1 and ask 2 (docs/deviations.md entry 24; decision 53)', () => {
+  // The forced re-ask (attempt 2) is out, its turn not started; the prompts held earlier in the run
+  // waited through it, and the drop's settle replays them all.
+  const r = reduce(forced({ askAttempts: 2, held: ['a', 'b'] }), { type: 'ask.dropped', reason: 'blocked', nowMs: 7000 }, CFG)
+  expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [] })
+  expect(users(r.effects)).toEqual([USER('a\n\nb')]); expect(r.effects.at(-1)).toEqual(USER('a\n\nb'))
+})
+test('first marker-less ask turn end in normal mode: the held prompts and the wake still go out, unchanged (docs/deviations.md entry 24)', () => {
+  const r = reduce(asking({ askTurnId: 'a1', held: ['a'], wake: true }), end(200000), CFG)
+  expect(r.state).toMatchObject({ phase: 'ASKING', noMarkerTurns: 1, askTurnId: null, held: [], wake: false })
+  expect(r.effects).toEqual([USER('a'), { type: 'submitWake', id: 1 }])
 })
 test('forced failure, no known path: BACKOFF, none toast, then submitUser (ref 1.10, 1.9 item 3, B.4; docs/deviations.md entry 18)', () => {
   const r = reduce(forced({ askAttempts: 2, askTurnId: 'a1', held: ['a'] }), end(320000, { answer: READY_BAD }), CFG)
@@ -350,10 +395,10 @@ test('wait-held message sent on a failed file check in a normal run, after the m
   expect(r.state).toMatchObject({ phase: 'BACKOFF', held: [] })
   expect(r.effects).toEqual([CLEAR_BANNER, toast(`Handoff file missing or empty: ${P}`), USER('w')])
 })
-test('wait-held message sent on the forced second ask, after the re-ask (docs/deviations.md entry 6; design item 20; ref 1.9 item 1)', () => {
+test('wait-held message stays held on the forced second ask, and goes out at the run end (docs/deviations.md entries 6, 24; design item 20; ref 1.9 item 1)', () => {
   const r = reduce(heldInWait(verifying({ mode: 'forced', askAttempts: 1, tokensAtAsk: 320000, focus: 'f' })), check(false), CFG)
-  expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, held: [] })
-  expect(r.effects).toEqual([reAsk('f', 320000), USER('w')])
+  expect(r.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, held: ['w'] })
+  expect(r.effects).toEqual([reAsk('f', 320000)])
 })
 test('wait-held message sent on the third rejection, after the error toast (docs/deviations.md entry 6; design item 20)', () => {
   const r = reduce(heldInWait(scheduled({ rejections: 2 })), rejected('turn running'), CFG)

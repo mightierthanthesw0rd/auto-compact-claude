@@ -30,7 +30,7 @@ Repo path used below: `/Users/apenn/git-projects/auto-compact/auto-compact-claud
    grep ' dbg id=' /private/tmp/auto-compact-e2e/debug.log | head -3
    ```
 
-   You should see: a line with `load=1 v=0.2.0 surface=terminal soft=30000 hard=60000 turns=3 minutes=5 countdown=5`. If nothing appears, the plugin did not load: stop and tell the controller. Expect one `load=1` line only: `tests/e2e/settings.json` turns the installed copy off in the test folder, so only the `--plugin-dir` copy runs. Two `load=1` lines with different ids mean both copies loaded: stop and tell the controller.
+   You should see: a line with `load=1 v=0.2.1 surface=terminal soft=30000 hard=60000 turns=3 minutes=5 countdown=5`. If nothing appears, the plugin did not load: stop and tell the controller. Expect one `load=1` line only: `tests/e2e/settings.json` turns the installed copy off in the test folder, so only the `--plugin-dir` copy runs. Two `load=1` lines with different ids mean both copies loaded: stop and tell the controller.
 
 ## Part 2: The ask, the handoff and the held message
 

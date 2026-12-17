@@ -173,6 +173,11 @@ export function reduce(state: State, event: Event, cfg: Config): Result {
 }
 
 // Turn-end order:
+//   0. A main-agent turn end that is not an answer, while COMPACTING with compact 'rejected' (the
+//      engine refused the compaction because a turn ran, and that turn then ended without an answer:
+//      a Stop, a refusal or an error): the run ends with no compaction, settle(BACKOFF), one toast,
+//      and the held prompts and a due wake go out as at any run end. Not a failed compaction:
+//      compactFailures and failures are untouched (docs/deviations.md entry 24).
 //   1. Ignore turn ends that are not from the main agent or are not answers; these return the input
 //      state untouched. A missing token count never blocks marker handling in any phase; it only
 //      skips the WATCH token gate and the BACKOFF threshold check (spec 8, 4.13, 4.15).
@@ -232,6 +237,14 @@ function onTurnEnd(
   e: Extract<Event, { type: 'turn.complete' }>,
   cfg: Config,
 ): Result {
+  // 0.
+  if (e.isMainAgent && e.reason !== 'answer' && state.phase === 'COMPACTING' && state.compact === 'rejected') {
+    return settle(state, 'BACKOFF', {
+      nowMs: e.nowMs,
+      effects: [{ type: 'toast', text: `Auto-compact: not compacting; a turn ended (${e.reason}) before the compaction could run` }],
+    })
+  }
+
   // 1.
   if (!e.isMainAgent || e.reason !== 'answer') return { state, effects: [] }
 
@@ -436,7 +449,9 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
 }
 
 // Decision 35: the held prompts, if any, go out as one message (blank line between, in order) after
-// the result's own effects, and the list is cleared.
+// the result's own effects, and the list is cleared. Not when the result sends the forced re-ask:
+// then they wait through it, and go out when the run ends, together with anything typed over the
+// second ask turn or in its wait (docs/deviations.md entry 24).
 // Entry 22: then the wake, if a message was delivered into the ask turn, once nothing else will start a turn for it:
 // the ask turn is over (a later delivery into it would need a second wake), the run is neither compacting (a turn
 // would block the compact call; the run's end releases it) nor counting down (the wake's turn start would cancel
@@ -447,12 +462,13 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
 // wake's turn sees them. Each wake gets the next id. One wake covers every message that arrived before it went out.
 function release(r: Result): Result {
   let { state, effects } = r
-  if (state.held.length > 0) {
+  const reasking = effects.some(x => x.type === 'submitAsk')
+  if (state.held.length > 0 && !reasking) {
     effects = [...effects, { type: 'submitUser', text: state.held.join('\n\n') }]
     state = { ...state, held: [] }
   }
   const due = state.wake && !state.wakeHold && state.askTurnId === null && state.phase !== 'COMPACTING' &&
-    state.phase !== 'COUNTDOWN' && !effects.some(x => x.type === 'submitAsk')
+    state.phase !== 'COUNTDOWN' && !reasking
   if (due) {
     const id = state.wakeSeq + 1
     effects = [...effects, { type: 'submitWake', id }]
@@ -484,15 +500,16 @@ function askEffect(mode: Mode, focus: string | undefined, tokens: number | null,
 // a known handoff path is checked again by the same rule, so the run compacts only on a file written
 // during this run (the model wrote it but botched the marker). The path a HANDOFF-READY named in this
 // run comes first (the newest), then the last one that passed a check. With neither the run ends at
-// once (fallbackFailed). The re-ask releases the held prompts (decision 35); the fallback's
-// check keeps them held (step verifying).
+// once (fallbackFailed). The re-ask keeps the held prompts held (decision 35; docs/deviations.md
+// entry 24): they wait through the second ask and go out when the run ends, together with anything
+// typed over that ask turn or in its wait; the fallback's check keeps them held too (step verifying).
 // `cfg` is unused today; it is kept in the signature the brief specifies.
 function forcedFailure(state: State, _cfg: Config, nowMs: number): Result {
   if (state.askAttempts < 2) {
-    return release({
+    return {
       state: { ...state, phase: 'ASKING', askAttempts: 2, noMarkerTurns: 0, compact: 'idle' },
       effects: [askEffect('forced', state.focus, state.tokensAtAsk, 2)],
-    })
+    }
   }
   const path = state.runHandoffPath ?? state.lastGoodHandoff
   if (path !== null) {
