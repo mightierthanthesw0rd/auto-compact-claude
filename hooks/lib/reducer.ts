@@ -19,6 +19,7 @@ export type State = {
   returnToPaused: boolean       // /auto-compact:now was run from PAUSED (spec 4.16): every settle goes back to PAUSED
   memoryNotices: { file: string; rule: string }[]   // shown in the memory band until Alden's next message (spec 4.15)
   askTurnId: string | null      // the main-agent turn running the plugin's ask; null once it ends (decision 35)
+  askPending: boolean           // an ask was submitted and its turn has not started yet (entry 24)
   held: string[]                // Alden's prompts typed during the ask turn or the wait before the compact call, replayed as one when the run ends (decision 35)   // extended hold (docs/deviations.md)
   dropNoticed: boolean          // a refused ask was toasted and no ask has been delivered since: later drops only log (decision 53)
   runStartMs: number | null     // the run's start: a handoff must be modified at or after it (docs/deviations.md entry 18)
@@ -92,6 +93,7 @@ export function initialState(): State {
     returnToPaused: false,
     memoryNotices: [],
     askTurnId: null,
+    askPending: false,
     held: [],
     dropNoticed: false,
     runStartMs: null,
@@ -226,12 +228,12 @@ function onTurnComplete(
   if (base.askTurnId === null) {
     const r = onTurnEnd(base, e, cfg)
     // Entry 22: the retry of a refused wake, now that the hold is off. Only when it can go now: called while
-    // COMPACTING, release would replay held prompts before the compaction. And not while a forced re-ask is
-    // pending with held prompts (ASKING with held non-empty, entry 24): then neither the held prompts nor
-    // the retry go out on an unrelated turn end — both wait until the second ask's turn or the run ends,
-    // preserving the replay-before-wake order.
-    const retry = r.state.wake && r.state.wakeRetry && !r.state.wakeHold && r.state.phase !== 'COMPACTING' &&
-      !(r.state.phase === 'ASKING' && r.state.held.length > 0)
+    // COMPACTING, release would replay held prompts before the compaction. And not while an ask is pending
+    // (submitted, its turn not started yet — entry 24): then neither held prompts nor the retry go out on an
+    // unrelated turn end; both wait until that ask's turn or the run ends, even when nothing is held. Once
+    // the ask turn has started and ended (e.g. aborted by Stop), askPending is false, so the user's next
+    // answered turn still sends the retry in ASKING.
+    const retry = r.state.wake && r.state.wakeRetry && !r.state.wakeHold && r.state.phase !== 'COMPACTING' && !r.state.askPending
     return retry ? release(r) : r
   }
   const r = onTurnEnd({ ...base, askTurnId: null }, e, cfg)
@@ -333,6 +335,7 @@ function onHandoffReady(state: State, path: string, nowMs: number, cfg: Config):
       ...state,
       phase: 'COMPACTING',
       compact: 'verifying',
+      askPending: false,
       rejections: 0,
       mode: state.mode ?? 'normal',
       noMarkerTurns: 0,
@@ -449,6 +452,7 @@ function settle(state: State, target: SettleTarget, opts: SettleOpts = {}): Resu
     phase,
     mode: null,
     askAttempts: 0,
+    askPending: false,
     noMarkerTurns: 0,
     compact: 'idle',
     rejections: 0,
@@ -524,14 +528,14 @@ function askEffect(mode: Mode, focus: string | undefined, tokens: number | null,
 function forcedFailure(state: State, _cfg: Config, nowMs: number): Result {
   if (state.askAttempts < 2) {
     return {
-      state: { ...state, phase: 'ASKING', askAttempts: 2, noMarkerTurns: 0, compact: 'idle' },
+      state: { ...state, phase: 'ASKING', askAttempts: 2, askPending: true, noMarkerTurns: 0, compact: 'idle' },
       effects: [askEffect('forced', state.focus, state.tokensAtAsk, 2)],
     }
   }
   const path = state.runHandoffPath ?? state.lastGoodHandoff
   if (path !== null) {
     return {
-      state: { ...state, phase: 'COMPACTING', compact: 'verifying', fallbackCheck: true, rejections: 0, noMarkerTurns: 0 },
+      state: { ...state, phase: 'COMPACTING', compact: 'verifying', askPending: false, fallbackCheck: true, rejections: 0, noMarkerTurns: 0 },
       effects: [{ type: 'verifyHandoff', path }],
     }
   }
@@ -570,7 +574,7 @@ function onCountdownDone(state: State, nowMs: number): Result {
   // The run starts with its first ask (docs/deviations.md entry 18).
   const runStartMs = attempt === 1 || state.runStartMs === null ? nowMs : state.runStartMs
   return {
-    state: { ...state, phase: 'ASKING', mode, askAttempts, noMarkerTurns: 0, runStartMs },
+    state: { ...state, phase: 'ASKING', mode, askAttempts, askPending: true, noMarkerTurns: 0, runStartMs },
     effects: [{ type: 'banner', text: BANNER_COMPACTING }, askEffect(mode, state.focus, state.tokensAtAsk, attempt)],
   }
 }
@@ -643,7 +647,7 @@ function onTurnStart(state: State, e: Extract<Event, { type: 'turn.start' }>): R
   const base: State = { ...cancelled.state, turnStartMs: e.nowMs }
   if (isOwnAsk(e.text)) {
     // The ask was delivered: a later refusal is news again (decision 53).
-    return { state: { ...base, askTurnId: e.turnId, dropNoticed: false }, effects: cancelled.effects }
+    return { state: { ...base, askTurnId: e.turnId, askPending: false, dropNoticed: false }, effects: cancelled.effects }
   }
   if (isPluginMessage(e.text) || base.memoryNotices.length === 0) return { state: base, effects: cancelled.effects }
   return {
@@ -741,6 +745,7 @@ function onNow(state: State, e: Extract<Event, { type: 'command.now' }>): Result
     phase: 'ASKING',
     mode: 'forced',
     askAttempts: 1,
+    askPending: true,
     noMarkerTurns: 0,
     compact: 'idle',
     tokensAtAsk: tokens,
@@ -813,7 +818,7 @@ function onReset(state: State): Result {
     type: 'toast',
     text: `Held message discarded (session changed): ${first60(text)}`,
   }))
-  const cleared: State = { ...state, askTurnId: null, held: [], dropNoticed: false, wake: false, wakeRetry: false, wakeHold: false, wakeOut: false, pausedToastStep: 0 }
+  const cleared: State = { ...state, askTurnId: null, askPending: false, held: [], dropNoticed: false, wake: false, wakeRetry: false, wakeHold: false, wakeOut: false, pausedToastStep: 0 }
   if (state.phase === 'PAUSED' && !state.returnToPaused) return { state: cleared, effects: discard }
   const settled = settle(cleared, 'WATCH', { clearUi: true })
   const effects: Effect[] = [...settled.effects]

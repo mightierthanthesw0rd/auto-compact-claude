@@ -557,4 +557,21 @@ describe('a second Stop while a retry is pending, and other holds', () => {
     expect(t.state).toMatchObject({ phase: 'WATCH', held: [], wake: false })
     expect(prompts(t.effects)).toEqual([USER('w'), { type: 'submitWake', id: 2 }])
   })
+  test('a pending wake retry waits while the forced re-ask is pending even with nothing held: the unrelated turn end sends nothing; the run\'s end sends the wake (entry 24)', () => {
+    let t = run(inAskTurn(), [JOB, ...NOT_NOW, refused(1)])
+    t = run(t.state, [end(320000, { answer: 'reply' })])
+    t = run(t.state, [{ type: 'countdown.done', nowMs: 600 }, askStart('a1'), end(200000, { answer: READY })])
+    // Nothing typed during the wait; the file check fails and sends forced re-ask (attempt 2).
+    t = run(t.state, [check(false)])
+    expect(t.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, askPending: true, held: [], wake: true, wakeRetry: true, wakeHold: false })
+    expect(prompts(t.effects)).toEqual([{ type: 'submitAsk', mode: 'forced', tokens: 320000, attempt: 2 }])
+    // An unrelated main-agent turn ends answered before ask 2's turn starts: nothing goes out.
+    t = run(t.state, [end(200000, { answer: 'something else' })])
+    expect(t.state).toMatchObject({ phase: 'ASKING', askAttempts: 2, askPending: true, held: [], wake: true, wakeRetry: true, wakeHold: false })
+    expect(t.effects).toEqual([])
+    // Ask 2's turn starts, answers READY, and the run compacts: the wake goes out at the run's end.
+    t = run(t.state, [askStart('a2'), ...SUCCESS])
+    expect(t.state).toMatchObject({ phase: 'WATCH', askPending: false, wake: false })
+    expect(prompts(t.effects)).toEqual([{ type: 'submitWake', id: 2 }])
+  })
 })
