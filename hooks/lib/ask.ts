@@ -113,13 +113,13 @@ function between(s: string, open: string, close: string): string {
 
 // One line naming a delivery the ask turn swallowed: who sent it and a short identifying excerpt (entry 25).
 // The three shapes are the ones Claude Code 2.1.348/2.1.350 were verified to deliver; anything else falls back
-// to the origin the engine attests. A live probe (build/4_wake_quote_photos/2026-12-16-bundle-probe-report.md,
-// Claude Code 2.1.351) saw no bundled prompts: which shape carries a subagent's report depends on the
-// permission mode — auto mode delivers `<agent-message>` with origin `peer`, other modes a
-// `<task-notification>` with origin `task-notification` whose summary is quoted with no excerpt of its
-// `<result>`. Only the earliest of the three opening tags is considered, and only when the reported origin
-// fits that shape (or `origin` is omitted), so a wrapper tag quoted inside a delivery's body cannot pick
-// the sender.
+// to the origin the engine attests. A live probe (docs/host-facts.md row 27, Claude Code 2.1.351) saw no
+// bundled prompts: which shape carries a subagent's report depends on the permission mode — auto mode delivers
+// `<agent-message>` at index 0 with origin `peer`, while `acceptEdits` (and presumably other non-auto modes)
+// delivers `<task-notification>` with origin `task-notification`, whose summary is quoted with no excerpt of
+// its `<result>`. Only the earliest of the three opening tags is considered, and only when the reported origin
+// fits that shape (or `origin` is omitted) — and for `<agent-message>`, only when nothing but whitespace
+// precedes it — so a wrapper tag quoted inside a delivery's body cannot pick the sender.
 export function describeDelivery(text: string, origin?: DeliveryOrigin): string {
   // The earliest of the three opening tags, found once in linear time.
   const first = text.search(/<(?:agent-message(?=[\s>])|cross-session-message(?=[\s>])|task-notification>)/)
@@ -131,8 +131,8 @@ export function describeDelivery(text: string, origin?: DeliveryOrigin): string 
     if (close !== -1) {
       const openTag = text.slice(first, close + 1)
       const afterOpen = close + 1
-      // 1. A subagent's message or hand-back.
-      if (peerOk && /^<agent-message(?=[\s>])/.test(openTag)) {
+      // 1. A subagent's message or hand-back (must open the text, apart from leading whitespace).
+      if (peerOk && /^<agent-message(?=[\s>])/.test(openTag) && text.slice(0, first).trim() === '') {
         const id = /\sfrom="([^"]+)"/.exec(openTag)?.[1]
         if (id !== undefined && id !== '') {
           const end = text.indexOf('</agent-message>', afterOpen)
@@ -165,8 +165,10 @@ export function describeDelivery(text: string, origin?: DeliveryOrigin): string 
       else if (taskOk && openTag === '<task-notification>') {
         const end = text.indexOf('</task-notification>', afterOpen)
         const block = end === -1 ? text.slice(afterOpen) : text.slice(afterOpen, end)
-        const taskId = oneLine(between(block, '<task-id>', '</task-id>'))
-        const summary = oneLine(between(block, '<summary>', '</summary>'))
+        const resultAt = block.search(/<result(?=[\s>])/)
+        const head = resultAt === -1 ? block : block.slice(0, resultAt)
+        const taskId = oneLine(between(head, '<task-id>', '</task-id>'))
+        const summary = oneLine(between(head, '<summary>', '</summary>'))
         if (taskId !== '' && summary !== '') return quoted(`Background task ${taskId}`, summary)
         if (taskId !== '') return quoted(`Background task ${taskId}`, '')
         if (summary !== '') return quoted('Background task', summary)
