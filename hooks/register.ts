@@ -390,7 +390,10 @@ async function screenPrompt(
   e: { text: string; turnId?: string; origin: { kind: string; name?: string; server?: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
 ): Promise<boolean> {
   let held = false
-  const originName = e.origin.kind === 'plugin' ? e.origin.name : e.origin.kind === 'channel' ? e.origin.server : undefined
+  // Entry 25: an empty or whitespace-only name is a missing one, so it is left off the origin (describeDelivery
+  // then names the line by the generic wording, not by a bare `Plugin: "..."`).
+  const rawName = e.origin.kind === 'plugin' ? e.origin.name : e.origin.kind === 'channel' ? e.origin.server : undefined
+  const originName = rawName?.trim()
   try {
     await dispatch(
       $,
@@ -404,7 +407,7 @@ async function screenPrompt(
         isMeta: e.isMeta === true,
         // The wake after a run (entry 22): this plugin's own prompts (ask, replay, wake) are never a delivery.
         fromSelf: e.origin.kind === 'plugin' && e.origin.name === PLUGIN_NAME,
-        origin: originName === undefined ? { kind: e.origin.kind } : { kind: e.origin.kind, name: originName },
+        origin: originName === undefined || originName === '' ? { kind: e.origin.kind } : { kind: e.origin.kind, name: originName },
       },
       effects => {
         held = effects.some(x => x.type === 'holdPrompt')

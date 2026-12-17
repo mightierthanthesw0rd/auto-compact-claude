@@ -58,81 +58,127 @@ function cut(s: string, max: number): string {
   return (idx >= Math.floor((max - 3) / 2) ? head.slice(0, idx) : head) + '...'
 }
 
-// `Label: "excerpt"` — the excerpt is the sender's words, quoted so it cannot read as the plugin's own: double
-// quotes become single, so an excerpt cannot close its own quotes. Empty excerpt: the label alone (or an
-// explicit "(empty)" for the generic label, so the line still reads as one).
+// `Label: "excerpt"` — the excerpt is the sender's words, quoted so it cannot read as the plugin's own:
+// straight, curly and fullwidth double quotes ( " “ ” „ ‟ ＂ ) become single, so an excerpt cannot close
+// its own quotes. Empty excerpt: the label alone (or an explicit "(empty)" for the generic label, so the
+// line still reads as one).
 function quoted(label: string, rawExcerpt: string): string {
   const cleanLabel = cut(oneLine(label), LABEL_MAX)
-  const cleanExcerpt = oneLine(rawExcerpt).replace(/"/g, "'")
+  const cleanExcerpt = oneLine(rawExcerpt).replace(/["\u201C\u201D\u201E\u201F\uFF02]/g, "'")
   if (cleanExcerpt === '') return cleanLabel === 'Message' ? 'Message: "(empty)"' : cleanLabel
   const avail = LINE_MAX - cleanLabel.length - 4
   return `${cleanLabel}: "${cut(cleanExcerpt, avail)}"`
 }
 
-// `Label: body` — for the `<task-notification>` summary, which the host sends as a plain line, not a quote.
-function plain(label: string, rawBody: string): string {
-  const cleanLabel = cut(oneLine(label), LABEL_MAX)
-  const cleanBody = oneLine(rawBody)
-  if (cleanBody === '') return cleanLabel
-  const avail = LINE_MAX - cleanLabel.length - 2
-  return `${cleanLabel}: ${cut(cleanBody, avail)}`
+// The host's notice about content another party authored is never part of a message. Scanned with indexOf
+// only, so repeated unclosed notices cost linear time (a lazy regex over the whole body goes quadratic on
+// them): once a closing tag is not found, none is searched for again (`noMoreClose`). Closed, self-closing
+// and unclosed notices all lose their tag (and, when closed, their content); the content of an unclosed one
+// stays, as before.
+const ARTIFACT_OPEN = '<artifact-content-authored-by-others'
+const ARTIFACT_CLOSE = '</artifact-content-authored-by-others>'
+function stripArtifactNotices(body: string): string {
+  let out = ''
+  let pos = 0
+  let noMoreClose = false
+  for (;;) {
+    const at = body.indexOf(ARTIFACT_OPEN, pos)
+    if (at === -1) break
+    // The tag's boundary: whitespace, the `/` of a self-closing tag, or the `>` that ends it.
+    const next = body[at + ARTIFACT_OPEN.length]
+    if (next !== undefined && !/[\s/>]/.test(next)) { out += body.slice(pos, at + 1); pos = at + 1; continue }
+    const gt = body.indexOf('>', at)
+    // No `>` ends the notice, and none can end any later one either: the rest stays as it is.
+    if (gt === -1) { out += body.slice(pos); return out }
+    out += body.slice(pos, at)
+    const selfClosing = body.charCodeAt(gt - 1) === 47 /* `/` */
+    pos = gt + 1
+    if (selfClosing) continue
+    if (noMoreClose) continue
+    const close = body.indexOf(ARTIFACT_CLOSE, gt + 1)
+    if (close === -1) { noMoreClose = true; continue }
+    pos = close + ARTIFACT_CLOSE.length
+  }
+  out += body.slice(pos)
+  return out
+}
+
+// The text between `open` and the first `close` after it, or '' when either is missing (indexOf only: linear).
+function between(s: string, open: string, close: string): string {
+  const a = s.indexOf(open)
+  if (a === -1) return ''
+  const b = s.indexOf(close, a + open.length)
+  return b === -1 ? '' : s.slice(a + open.length, b)
 }
 
 // One line naming a delivery the ask turn swallowed: who sent it and a short identifying excerpt (entry 25).
 // The three shapes are the ones Claude Code 2.1.348/2.1.350 were verified to deliver; anything else falls back
-// to the origin the engine attests. `<agent-message>` is checked before `<task-notification>`: the host can
-// deliver the two as one prompt, and only up to `</agent-message>` is the agent's report.
+// to the origin the engine attests. A live probe (build/4_wake_quote_photos/2026-12-16-bundle-probe-report.md,
+// Claude Code 2.1.351) saw no bundled prompts: which shape carries a subagent's report depends on the
+// permission mode — auto mode delivers `<agent-message>` with origin `peer`, other modes a
+// `<task-notification>` with origin `task-notification` whose summary is quoted with no excerpt of its
+// `<result>`. Only the earliest of the three opening tags is considered, and only when the reported origin
+// fits that shape (or `origin` is omitted), so a wrapper tag quoted inside a delivery's body cannot pick
+// the sender.
 export function describeDelivery(text: string, origin?: DeliveryOrigin): string {
-  // 1. A subagent's message or hand-back.
-  const agent = /<agent-message\b[^>]*\bfrom="([^"]+)"[^>]*>/.exec(text)
-  if (agent !== null) {
-    const id = agent[1] ?? ''
-    const start = agent.index + agent[0].length
-    const end = text.indexOf('</agent-message>', start)
-    const body = end === -1 ? text.slice(start) : text.slice(start, end)
-    const marker = body.indexOf('The report follows:')
-    if (marker !== -1) return quoted(`Report from subagent ${id}`, body.slice(marker + 'The report follows:'.length))
-    // The host may frame the message on a first line; the message itself starts on the second.
-    const lines = body.split(/\r?\n/)
-    while (lines.length > 0 && (lines[0] ?? '').trim() === '') lines.shift()
-    while (lines.length > 0 && (lines[lines.length - 1] ?? '').trim() === '') lines.pop()
-    return quoted(`Message from subagent ${id}`, lines.length >= 2 ? lines.slice(1).join(' ') : (lines[0] ?? ''))
-  }
-  // 2. Another session's message.
-  const xsession = /<cross-session-message\b([^>]*)>/.exec(text)
-  if (xsession !== null) {
-    const attrs = xsession[1] ?? ''
-    const named = /from-name="([^"]+)"/.exec(attrs) ?? /from="([^"]+)"/.exec(attrs)
-    const sender = named?.[1]
-    if (sender !== undefined && sender !== '') {
-      const start = xsession.index + xsession[0].length
-      const end = text.indexOf('</cross-session-message>', start)
-      let body = end === -1 ? text.slice(start) : text.slice(start, end)
-      // The host's notice about content another party authored is never part of the message.
-      body = body.replace(/<artifact-content-authored-by-others\b[^>]*\/?>(?:[\s\S]*?<\/artifact-content-authored-by-others>)?/g, '')
-      let paragraph = ''
-      for (const chunk of body.split(/\r?\n\s*\r?\n/)) {
-        const trimmed = chunk.trim()
-        if (trimmed !== '') { paragraph = trimmed; break }
+  // The earliest of the three opening tags, found once in linear time.
+  const first = text.search(/<(?:agent-message(?=[\s>])|cross-session-message(?=[\s>])|task-notification>)/)
+  const kind = origin?.kind
+  const peerOk = kind === undefined || kind === 'peer' || kind === 'peer-send-message'
+  const taskOk = kind === undefined || kind === 'task-notification'
+  if (first !== -1) {
+    const close = text.indexOf('>', first)
+    if (close !== -1) {
+      const openTag = text.slice(first, close + 1)
+      const afterOpen = close + 1
+      // 1. A subagent's message or hand-back.
+      if (peerOk && /^<agent-message(?=[\s>])/.test(openTag)) {
+        const id = /\sfrom="([^"]+)"/.exec(openTag)?.[1]
+        if (id !== undefined && id !== '') {
+          const end = text.indexOf('</agent-message>', afterOpen)
+          const body = end === -1 ? text.slice(afterOpen) : text.slice(afterOpen, end)
+          const marker = body.indexOf('The report follows:')
+          if (marker !== -1) return quoted(`Report from subagent ${id}`, body.slice(marker + 'The report follows:'.length))
+          // The host may frame the message on a first line; the message itself starts on the second.
+          const lines = body.split(/\r?\n/)
+          while (lines.length > 0 && (lines[0] ?? '').trim() === '') lines.shift()
+          while (lines.length > 0 && (lines[lines.length - 1] ?? '').trim() === '') lines.pop()
+          return quoted(`Message from subagent ${id}`, lines.length >= 2 ? lines.slice(1).join(' ') : (lines[0] ?? ''))
+        }
       }
-      if (paragraph.startsWith(`${sender}:`)) paragraph = paragraph.slice(sender.length + 1).replace(/^\s+/, '')
-      return quoted(`Message from session ${sender}`, paragraph)
+      // 2. Another session's message.
+      else if (peerOk && /^<cross-session-message(?=[\s>])/.test(openTag)) {
+        const sender = /\sfrom-name="([^"]+)"/.exec(openTag)?.[1] ?? /\sfrom="([^"]+)"/.exec(openTag)?.[1]
+        if (sender !== undefined && sender !== '') {
+          const end = text.indexOf('</cross-session-message>', afterOpen)
+          const body = stripArtifactNotices(end === -1 ? text.slice(afterOpen) : text.slice(afterOpen, end))
+          let paragraph = ''
+          for (const chunk of body.split(/\r?\n\s*\r?\n/)) {
+            const trimmed = chunk.trim()
+            if (trimmed !== '') { paragraph = trimmed; break }
+          }
+          if (paragraph.startsWith(`${sender}:`)) paragraph = paragraph.slice(sender.length + 1).replace(/^\s+/, '')
+          return quoted(`Message from session ${sender}`, paragraph)
+        }
+      }
+      // 3. A background task or subagent finishing.
+      else if (taskOk && openTag === '<task-notification>') {
+        const end = text.indexOf('</task-notification>', afterOpen)
+        const block = end === -1 ? text.slice(afterOpen) : text.slice(afterOpen, end)
+        const taskId = oneLine(between(block, '<task-id>', '</task-id>'))
+        const summary = oneLine(between(block, '<summary>', '</summary>'))
+        if (taskId !== '' && summary !== '') return quoted(`Background task ${taskId}`, summary)
+        if (taskId !== '') return quoted(`Background task ${taskId}`, '')
+        if (summary !== '') return quoted('Background task', summary)
+      }
     }
   }
-  // 3. A background task or subagent finishing.
-  const task = /<task-notification>([\s\S]*?)(?:<\/task-notification>|$)/.exec(text)
-  if (task !== null) {
-    const block = task[1] ?? ''
-    const taskId = oneLine(/<task-id>([\s\S]*?)<\/task-id>/.exec(block)?.[1] ?? '')
-    const summary = oneLine(/<summary>([\s\S]*?)<\/summary>/.exec(block)?.[1] ?? '')
-    if (taskId !== '' && summary !== '') return plain(`Background task ${taskId}`, summary)
-    if (taskId !== '') return cut(`Background task ${taskId}`, LINE_MAX)
-    if (summary !== '') return plain('Background task', summary)
-  }
-  // 4. Nothing matched: the origin the engine attests names the line.
+  // 4. Nothing matched: the origin the engine attests names the line. An empty or whitespace-only name is a
+  // missing one (the adapter trims too), so the label falls back to the generic plugin/channel wording.
+  const name = origin?.name !== undefined ? oneLine(origin.name) : ''
   const label =
-    origin?.kind === 'plugin' ? (origin.name !== undefined ? `Plugin ${origin.name}` : 'Plugin message')
-      : origin?.kind === 'channel' ? (origin.name !== undefined ? `Channel ${origin.name}` : 'Channel message')
+    origin?.kind === 'plugin' ? (name !== '' ? `Plugin ${name}` : 'Plugin message')
+      : origin?.kind === 'channel' ? (name !== '' ? `Channel ${name}` : 'Channel message')
         : origin?.kind === 'task-notification' ? 'Background task'
           : origin?.kind === 'peer' || origin?.kind === 'peer-send-message' ? 'Peer session'
             : origin?.kind === 'scheduled-trigger' ? 'Scheduled trigger'

@@ -1007,7 +1007,7 @@ test('a real <task-notification> and a <cross-session-message> over one ask turn
   expect(h.plain().filter(x => x === 'submit:wake')).toHaveLength(1)
   const wake = h.submits.at(-1)
   expect(wake?.text).toBe(buildWake([
-    'Background task a963f160fd8b6a3cf: Agent "Opus review" finished',
+    'Background task a963f160fd8b6a3cf: "Agent \'Opus review\' finished"',
     'Message from session policy-sesh: "The review is under way, read-only."',
   ]))
   expect(one(h, { ev: 'compact.result' })).toEqual(expect.objectContaining({ wake: '0', missed: '0', fx: 'banner,toast,submitWake' }))
@@ -1025,6 +1025,25 @@ test('another plugin and a channel: the wake names the plugin and the channel (e
   expect(wake?.text).toBe(buildWake([
     'Plugin other: "the build broke again"',
     'Channel slack: "deploy finished"',
+  ]))
+})
+
+test('an empty or whitespace-only plugin name and channel server fall back to the generic wording (entry 25, PR 2 review)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  // The adapter trims the attested name/server and leaves a blank one off the origin.
+  await delivered($, 'from an unnamed plugin', { origin: { kind: 'plugin', name: '' } })
+  await delivered($, 'from a blank-name plugin', { origin: { kind: 'plugin', name: '   ' } })
+  await delivered($, 'from a nameless channel', { origin: { kind: 'channel', server: '' } })
+  await delivered($, 'from a blank-server channel', { origin: { kind: 'channel', server: '  \t ' } })
+  await toCompaction($, h)
+  await h.clock.settle()
+  const wake = h.submits.at(-1)
+  expect(wake?.text).toBe(buildWake([
+    'Plugin message: "from an unnamed plugin"',
+    'Plugin message: "from a blank-name plugin"',
+    'Channel message: "from a nameless channel"',
+    'Channel message: "from a blank-server channel"',
   ]))
 })
 
