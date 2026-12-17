@@ -28,4 +28,4 @@ export const pausedReminder = (tokens: number, step: number, soft: number, hard:
         : `${step}, ${step - hard} over the hard threshold (${hard})`
   return `Auto-compact is paused, and the context (${tokens} tokens) is past ${where}. Run /auto-compact:pause to resume.`
 }
-export const PLUGIN_VERSION = '0.2.1'
+export const PLUGIN_VERSION = '0.3.0'

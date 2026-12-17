@@ -1,7 +1,7 @@
 import { test, expect, mock } from 'claude-code/testing'
 import type { Engine, Mounted, MockClock } from 'claude-code/testing'
 import type { FsStat, On, PromptSubmitInput, RenderSurface, SessionCompactResult } from 'claude-code'
-import { buildWake, WAKE_TAG } from '../hooks/lib/ask'
+import { buildWake, describeDelivery, WAKE_TAG } from '../hooks/lib/ask'
 import { PLUGIN_VERSION } from '../hooks/lib/constants'
 
 // Adapter tests (design item 23) against the kit's stand-in host. Expected values come from
@@ -623,6 +623,9 @@ test('t19 debug lines never carry message text (plan global constraint; design i
   h.box.text = `${S} typed`
   await $.session.start({ cwd: '/x', surface: 'terminal', isInteractive: true })
   await toAskTurn($, h)
+  // Entry 25: a delivery over the ask turn, whose line and the wake that follows name it — its text must
+  // still stay out of every debug and log line.
+  await delivered($, `${S} job done`)
   await typed($, `${S} typed`, 'ask1')
   await h.clock.settle()
   await toCompaction($, h, `Wrote it, ${S}.\n${READY}\nMEMORY-WRITTEN: ~/.claude/CLAUDE.md: ${S} rule`)
@@ -637,6 +640,9 @@ test('t19 debug lines never carry message text (plan global constraint; design i
   expect(h.plain().filter(x => x.includes(S)).length).toBeGreaterThan(3)
   expect(h.debug().length).toBeGreaterThan(20)
   expect(h.debug().filter(l => l.includes(S))).toEqual([])
+  // Entry 25: the delivery's line reaches the wake's list but no log line — the only log line carrying S is
+  // the memory notice, the permanent record of a MEMORY-WRITTEN rule (spec 4.15), not message text.
+  expect(h.trace.filter(x => x.startsWith('log:') && x.includes(S))).toEqual([`log:[auto-compact ▸ memory] ~/.claude/CLAUDE.md: ${S} rule`])
 })
 
 // --- t20-t24, final-review fix wave (docs/deviations.md entries 18 and 19) ---------------
@@ -780,6 +786,11 @@ const WAKE_NOT_SENT = (why: string) => `toast:Auto-compact: wake not sent: ${why
 const delivered = ($: Engine, text: string, over: Partial<PromptSubmitInput> = {}) =>
   $.prompt.submit({ text, wait: false, origin: { kind: 'task-notification' }, turnId: 'ask1', ...over })
 
+// Entry 25: a delivery into the ask turn is followed by a wake naming it: the line describeDelivery makes from
+// the text and the origin the engine attests and the adapter maps (here the default `task-notification`), in the
+// wake's text.
+const wakeNaming = (text: string) => buildWake([describeDelivery(text, { kind: 'task-notification' })])
+
 for (const [label, over] of [['a background job notice', {}], ['a meta delivery (a subagent report)', { isMeta: true as const }]] as const) {
   test(`t25 ${label} delivered into the ask turn passes, and one wake follows the compaction (entry 22)`, async ($, on) => {
     const h = host(on)
@@ -790,12 +801,12 @@ for (const [label, over] of [['a background job notice', {}], ['a meta delivery 
     await h.clock.settle()
     expect(h.plain().slice(-3)).toEqual(['banner:null', 'toast:Auto-compacted 250000 -> 20000', 'submit:wake'])
     const wake = h.submits.at(-1)
-    expect(wake?.text).toBe(buildWake())
+    expect(wake?.text).toBe(wakeNaming('job done'))
     // Framed as the plugin's message, not the user's own words: no asUser.
     expect(wake?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
     expect(one(h, { ev: 'compact.result' })).toEqual(expect.objectContaining({ wake: '0', fx: 'banner,toast,submitWake' }))
     one(h, { kind: 'send', what: 'wake', result: 'started' })
-    expect(h.submits.filter(s => s.text === buildWake())).toHaveLength(1)
+    expect(h.submits.filter(s => s.text === wakeNaming('job done'))).toHaveLength(1)
   })
 }
 
@@ -851,11 +862,11 @@ test('t27 a refused wake goes to the reducer, is kept with a log line and no toa
   await $.turn.start({ text: 'hello', turnId: 'u1' })
   await $.turn.complete(end('hi', 'u1'))
   await h.clock.settle()
-  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  expect(h.submits.filter(x => x.text === wakeNaming('job done'))).toHaveLength(2)
   one(h, { kind: 'send', what: 'wake', result: 'started' })
   await $.turn.complete(end('again', 'u2'))
   await h.clock.settle()
-  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  expect(h.submits.filter(x => x.text === wakeNaming('job done'))).toHaveLength(2)
 })
 
 test('t27 a wake refused twice: the second refusal gives up with the toast and the log line (entry 22)', async ($, on) => {
@@ -866,10 +877,10 @@ test('t27 a wake refused twice: the second refusal gives up with the toast and t
   await h.clock.settle()
   await $.turn.complete(end('hi', 'u1'))
   await h.clock.settle()
-  expect(h.plain().slice(-3)).toEqual(['submit:wake', WAKE_NOT_SENT('a Stop stands'), 'log:auto-compact: wake not sent: a Stop stands'])
+  expect(h.plain().slice(-3)).toEqual(['submit:wake', WAKE_NOT_SENT('a Stop stands'), 'log:auto-compact: wake not sent: a Stop stands (1 missed)'])
   await $.turn.complete(end('again', 'u2'))
   await h.clock.advance(60_000)
-  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  expect(h.submits.filter(x => x.text === wakeNaming('job done'))).toHaveLength(2)
   expect(lines(h, { ev: 'handler.error' })).toEqual([])
 })
 
@@ -918,7 +929,7 @@ test('t29 an ask turn that ends in error after a delivery: one plugin-framed wak
   await delivered($, 'job done')
   await $.turn.complete(end('', 'ask1', { reason: 'error' }))
   await h.clock.settle()
-  const sent = h.submits.filter(x => x.text === buildWake())
+  const sent = h.submits.filter(x => x.text === wakeNaming('job done'))
   expect(sent).toHaveLength(1)
   expect(sent[0]?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
   expect(h.compacts).toEqual([]) // the run still waits in ASKING
@@ -932,13 +943,13 @@ test('t30 Stop over the ask turn after a delivery, host accepts: one plugin-fram
   await $.turn.complete(end('', 'ask1', { reason: 'aborted' }))
   await h.clock.settle()
   one(h, { ev: 'turn.complete', reason: 'aborted', wake: '0', fx: 'submitWake' })
-  const sent = h.submits.filter(x => x.text === buildWake())
+  const sent = h.submits.filter(x => x.text === wakeNaming('job done'))
   expect(sent).toHaveLength(1)
   expect(sent[0]?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
   await $.turn.start({ text: 'carry on', turnId: 'u1' })
   await $.turn.complete(end('done', 'u1'))
   await h.clock.advance(60_000)
-  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(1)
+  expect(h.submits.filter(x => x.text === wakeNaming('job done'))).toHaveLength(1)
 })
 
 test('t30 Stop over the ask turn after a delivery, host refuses (as it does after a person\'s Stop): no toast; an aborted turn end waits; the next answered turn end sends it once (entry 22)', async ($, on) => {
@@ -952,17 +963,17 @@ test('t30 Stop over the ask turn after a delivery, host refuses (as it does afte
   expect(h.toasts().filter(x => x.startsWith('Auto-compact: wake not sent'))).toEqual([])
   await $.turn.complete(end('', 'u0', { reason: 'aborted' }))
   await h.clock.settle()
-  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(1)
+  expect(h.submits.filter(x => x.text === wakeNaming('job done'))).toHaveLength(1)
   await $.turn.start({ text: 'carry on', turnId: 'u1' })
   await $.turn.complete(end('done', 'u1'))
   await h.clock.settle()
-  const sent = h.submits.filter(x => x.text === buildWake())
+  const sent = h.submits.filter(x => x.text === wakeNaming('job done'))
   expect(sent).toHaveLength(2)
   expect(sent[1]?.origin).toEqual({ kind: 'plugin', name: 'auto-compact' })
   one(h, { kind: 'send', what: 'wake', result: 'started' })
   await $.turn.complete(end('later', 'u2'))
   await h.clock.advance(60_000)
-  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  expect(h.submits.filter(x => x.text === wakeNaming('job done'))).toHaveLength(2)
 })
 
 test('t31 an accepted retry is reported to the reducer: wakeretry goes back to 0 (entry 22)', async ($, on) => {
@@ -977,6 +988,62 @@ test('t31 an accepted retry is reported to the reducer: wakeretry goes back to 0
   await h.clock.settle()
   // Wake 1 was refused; only the retry (wake 2) was taken, so one wake.sent line, with the retry closed.
   expect(one(h, { ev: 'wake.sent' })).toEqual(expect.objectContaining({ wake: '0', wakeretry: '0', wakehold: '0' }))
+})
+
+// --- the wake names each missed delivery (docs/deviations.md entry 25) ----------------------------------------------
+
+test('a real <task-notification> and a <cross-session-message> over one ask turn: one wake lists both lines in arrival order (entry 25)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  const TASK = '<task-notification>\n<task-id>a963f160fd8b6a3cf</task-id>\n<summary>Agent "Opus review" finished</summary>\n</task-notification>'
+  const PEER = '<cross-session-message from="wq-xs-sender" from-name="policy-sesh">\nThe review is under way, read-only.\n</cross-session-message>'
+  await delivered($, TASK)
+  expect(lines(h, { ev: 'prompt.submit', missed: '1' })).toHaveLength(1)
+  await delivered($, PEER, { origin: { kind: 'peer' } })
+  expect(lines(h, { ev: 'prompt.submit', missed: '2' })).toHaveLength(1)
+  await toCompaction($, h)
+  await h.clock.settle()
+  // One wake, listing both lines in arrival order: the task's id and summary, then the session's name and message.
+  expect(h.plain().filter(x => x === 'submit:wake')).toHaveLength(1)
+  const wake = h.submits.at(-1)
+  expect(wake?.text).toBe(buildWake([
+    'Background task a963f160fd8b6a3cf: Agent "Opus review" finished',
+    'Message from session policy-sesh: "The review is under way, read-only."',
+  ]))
+  expect(one(h, { ev: 'compact.result' })).toEqual(expect.objectContaining({ wake: '0', missed: '0', fx: 'banner,toast,submitWake' }))
+})
+
+test('another plugin and a channel: the wake names the plugin and the channel (entry 25)', async ($, on) => {
+  const h = host(on)
+  await toAskTurn($, h)
+  // The adapter maps the origin the engine attests: a plugin's `name`, a channel's `server`.
+  await delivered($, 'the build broke again', { origin: { kind: 'plugin', name: 'other' } })
+  await delivered($, 'deploy finished', { origin: { kind: 'channel', server: 'slack' } })
+  await toCompaction($, h)
+  await h.clock.settle()
+  const wake = h.submits.at(-1)
+  expect(wake?.text).toBe(buildWake([
+    'Plugin other: "the build broke again"',
+    'Channel slack: "deploy finished"',
+  ]))
+})
+
+test('a refused-then-retried wake sends the same named list twice (entry 25)', async ($, on) => {
+  const h = host(on, { wake: [{ drop: 'a Stop stands' }, 'ok'] })
+  await toAskTurn($, h)
+  await delivered($, 'job done')
+  await toCompaction($, h)
+  await h.clock.settle()
+  // The first send is refused; the reducer keeps the wake with its list.
+  expect(h.plain().slice(-1)).toEqual(['log:auto-compact: wake not sent: a Stop stands; retrying at the end of the next turn'])
+  await $.turn.start({ text: 'hello', turnId: 'u1' })
+  await $.turn.complete(end('hi', 'u1'))
+  await h.clock.settle()
+  // The retry carries the same named list, and the host takes it: no give-up toast, no unnamed wake.
+  const named = wakeNaming('job done')
+  expect(h.submits.filter(x => x.text === named)).toHaveLength(2)
+  expect(h.submits.filter(x => x.text.startsWith(WAKE_TAG))).toHaveLength(2)
+  expect(h.toasts().filter(x => x.startsWith('Auto-compact: wake not sent'))).toEqual([])
 })
 
 // --- t32-t37, the pause shown (docs/deviations.md entry 23) ---------------------------------------------------------
@@ -1174,6 +1241,6 @@ test('t40 step-0 aborted with a held prompt and a pending wake: the box is fille
   expect(h.plain().slice(-1)).toEqual([`log:auto-compact: wake not sent: ${STOPPED}; retrying at the end of the next turn`])
   await $.turn.complete(end('done', 'u1'))
   await h.clock.settle()
-  expect(h.submits.filter(x => x.text === buildWake())).toHaveLength(2)
+  expect(h.submits.filter(x => x.text === wakeNaming('job done'))).toHaveLength(2)
   one(h, { kind: 'send', what: 'wake', result: 'started' })
 })
