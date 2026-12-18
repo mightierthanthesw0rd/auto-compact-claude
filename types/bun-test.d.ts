@@ -30,5 +30,13 @@ declare module 'bun:test' {
     toThrow(expected?: string | RegExp | Error): void
   }
 
+  export const mock: {
+    module(specifier: string, factory: () => Record<string, unknown>): void
+  }
+
   export function expect<T>(actual: T): Matchers<T>
+}
+
+declare module 'node:fs' {
+  export function readFileSync(path: string | URL, encoding: 'utf8'): string
 }
