@@ -24,7 +24,7 @@ Subagent compactions pass through untouched. So do headless runs with no screen 
 
 ## Safety nets
 
-- **Escape cancels cleanly.** Pressing Escape while the handoff is being written cancels the compaction cleanly: no built-in summary runs, no failure toast, and nothing counts as a failure; Claude Code puts `/compact` back in your prompt box. If the plugin started the compaction, it returns to idle and may start a normal countdown again at the next turn end at or above `softThreshold` — run `/auto-compact:pause` to stop that.
+- **Escape cancels cleanly.** Pressing Escape while the handoff is being written cancels the compaction cleanly: no built-in summary runs, no failure toast, and nothing counts as a failure (on a typed `/compact`, Claude Code puts `/compact` back in your prompt box). If the plugin started the compaction, it returns to idle and may start a normal countdown again at the next turn end at or above `softThreshold` — run `/auto-compact:pause` to stop that.
 - **A failed handoff falls back, it does not stall.** If the handoff fork fails, times out (4 minutes), or returns an unusable reply, the hook falls back to the built-in summary, adds a message pointing at `handoff.md` and the full transcript, and shows a toast.
 - **Per-turn loop guard.** If the engine auto-compacts more than once in one turn, the second auto compaction onward falls back to the built-in summary; a typed `/compact` always writes a handoff (`docs/deviations.md` entry 30).
 - **Post-compaction loop guard.** After any compaction, the trigger records the context size at the first turn end after it, and waits until the context grows by at least `loopGuardTokens` (default 50,000) past that baseline before triggering again. The hold applies at the hard threshold too, so a session that keeps regrowing compacts only after meaningful new work.
@@ -56,7 +56,7 @@ Or turn it off and keep it installed: `claude plugin disable auto-compact@auto-c
 ## Changes from v0.3.0
 
 - `/auto-compact:now` is gone. Use Claude Code's built-in `/compact [focus]`: with this plugin loaded, every compaction it runs writes a handoff.
-- A pause no longer survives `/clear`: `/clear` now unpauses and resets the trigger.
+- A pause no longer survives `/clear` or `/resume`: both now unpause and reset the trigger.
 - The separate handoff skill and the pointer-line mechanism are gone: every compaction writes a handoff automatically, inline in the new context, plus the paths of the files on disk.
 - v1.0.0 never writes to memory files. The handoff's "Proposed memories" section lists candidate memories for you to raise with the next session.
 
@@ -77,7 +77,7 @@ The plugin does not correct values against each other: a number must be at least
 
 ## Commands
 
-- `/auto-compact:pause` pauses or resumes the plugin's own trigger. The pause stops only that trigger: a typed `/compact` and Claude Code's own auto-compaction still compact, and still write handoffs. While paused, the band above the prompt says so (`auto-compact: paused (/auto-compact:pause to resume)`); a pause after repeated compaction failures names the count. `/clear` unpauses and resets the trigger. A pause does not survive a new session or a plugin reload.
+- `/auto-compact:pause` pauses or resumes the plugin's own trigger, replying `Auto-compact paused` or `Auto-compact resumed`. The pause stops only that trigger: a typed `/compact` and Claude Code's own auto-compaction still compact, and still write handoffs. While paused, the band above the prompt says so (`auto-compact: paused (/auto-compact:pause to resume)`); a pause after repeated compaction failures names the count. `/clear` and `/resume` unpause and reset the trigger. A pause does not survive a new session or a plugin reload.
 - `/compact [focus]` is Claude Code's own command; with this plugin loaded, the compaction it runs writes a handoff first. The optional focus tells the handoff what to keep, for example `/compact keep the API migration plan`.
 
 ## Sizing it with Claude Code's own auto-compact
@@ -118,7 +118,7 @@ Run it from the repository. It overrides a user-level install: in that repositor
 - The plugin does nothing where no screen is attached (`claude -p` and SDK scripts): compactions there run with the built-in summarizer. It does run in Claude Code Desktop, which attaches a screen, though v1.0.0's plugin-run auto-trigger has not yet been live-tested there (L4 pending).
 - The handoff fork has a 4-minute timeout; a handoff that takes longer falls back to the built-in summary, with a pointer message and a toast.
 - While paused, a typed `/compact` and the engine's own auto-compaction still compact and write handoffs: the pause stops only the plugin's trigger.
-- If saving the handoff files fails, the compaction still happens with the handoff inline; a toast says the files were not saved.
+- If saving the handoff files fails, the compaction still happens with the handoff inline; a toast says the files were not saved, and the inline `[auto-compact]` message marks any unsaved file as not updated rather than claiming it is on disk.
 - The loop guard means that if the context right after a compaction is already at or above `softThreshold`, a session that keeps regrowing compacts roughly every `loopGuardTokens` tokens (default 50,000), not back to back. With the defaults, normal sessions drop below `softThreshold` after compacting, so the guard does not pace them.
 - Handoff files live in the session scratchpad under the system temp folder; a reboot or routine cleanup can clear them. If a handoff matters beyond the session, ask Claude to copy it somewhere permanent.
 
