@@ -14,9 +14,21 @@ export const HANDOFF_PROMPT_PLACEHOLDERS = [
   'GIT',
 ] as const
 
-export const HANDOFF_PROMPT_TEMPLATE: string = `You are about to lose this conversation's context: it is being compacted, and the session that continues will see only what you write now (plus any in-flight tool call and results if compaction arrived mid-turn). You have no tools in this reply; write plain text. Your reply is the whole handoff, and it is the only thing that will carry this session's state across the compaction.
+export const HANDOFF_PROMPT_TEMPLATE: string = `This session is about to be compacted. The session that continues will start from what you write now, plus the files on disk and the system prompt; the rest of this conversation will be gone. You have no tools in this reply; write plain text.
 
 Write it for a session that has none of this conversation. It must be able to carry on the work without asking the user again, and without trusting anything you cannot back up. A confident wrong handoff is worse than an honest gap, so if the conversation does not establish a fact, mark it \`[unverified]\`; leave it out only if nothing in the handoff depends on it. Do not invent a go-ahead: only the user's own explicit words are one, and a proposal of yours is not one until the user approves it. A go-ahead the user gave still stands after compaction, for the work it covers, until the user withdraws it. Never propose edits to a CLAUDE.md as done; flag a wanted change under Awaiting User. No padding; omit empty blocks.
+
+The compaction may come in the middle of work: the engine's own auto-compaction can fire partway through a turn. If something was under way, say in In Flight what step it was at, what you had found that is not yet written down or reported, and what you meant to do next. At a quiet turn end, leave In Flight out.
+
+Setbacks are where detail most often goes missing. When something failed or went wrong in this stretch of work (a test, a run, an approach), the next session will be asked what happened, and it needs to answer from one place: what failed, each cause you found, which runs or items it affected, and what was done or is planned about it. Splitting those pieces across blocks loses the link between them. A gotcha written as a general rule keeps the guard but not the failure it explained, and a results table that says only "failed (driver)" leaves the reader guessing which cause applies. So keep each recent setback whole, as one short entry under Recent Setbacks, and point to it from Gotchas or Next rather than restating it. For example: "Integration run 2 failed: the mock server bound port 8080, which the dev server already held, and the retry wrapper hid the bind error. Tests 4 and 7 were affected. Both fixed (the mock now takes a free port; the wrapper logs bind errors); run 2 not yet repeated." A setback that is resolved and explains nothing the next session will meet can shrink to one line.
+
+{{UNSEEN_BLOCK}}
+
+{{FOCUS_BLOCK}}
+
+Size: aim for about 8,000-10,000 characters across both parts. That is a target, not a limit: if the state truly needs more, write more, and if it needs less, write less. When there is more than fits, cut in this order: first the narrative (how the work got here, but not the Recent Setbacks entries), then detail that a file on disk already holds, which you point to instead. Keep whole what the next session acts on: the decisions, what is awaiting the user, the next steps, and the pointers.
+
+Write it straight away. You already know this conversation, so there is nothing to research or plan at length: a direct, well-ordered first pass is what is wanted, and the user is waiting while you write.
 
 ## What to output
 
@@ -30,19 +42,20 @@ Write nothing before Part 1 and nothing after Part 2. Do not wrap either part in
 
 ## Part 1: handoff.md
 
-First line: a header with your role, the time now (\`{{NOW}}\`), roughly how large the context is (\`{{TOKENS}}\` tokens), and \`trigger {{TRIGGER}}\`.
+First line: a header with your role, the time now ({{NOW}}), the context size ({{TOKENS}}), what started this compaction ({{TRIGGER}}), and \`handoff mode normal\`.
 
-Format each block below as a level-2 markdown heading (\`## <block name>\`), in this order, omitting any that are empty:
+Then these blocks, in this order, each as a level-2 markdown heading (\`## Task State\`, \`## Awaiting User\`, and so on), omitting any that are empty:
 
 | Block | Content |
 |---|---|
 | Task State | 3-5 sentences, written last and checked against every other block, so it cannot contradict them. |
-| In Flight | Only if the compaction came in the middle of work (including mid-turn engine auto-compact): the step under way, reasoning not yet written down, results not yet reported, and the action you had planned next. Enough detail to pick it up cold. |
+| In Flight | Only if the compaction came in the middle of work (see above). |
 | Git/Head | From the git output given below, otherwise \`[unverified]\`. |
-| Running | Agents, worktrees, ports, awaited peer sessions. Each agent entry lists the agent's ID and its output-file path. |
+| Running | Agents, background tasks, worktrees, ports, awaited peer sessions. Each entry lists its ID and its output-file path. |
 | Awaiting User | Items with stable bold titles. The pending question verbatim. |
 | Decisions Locked | One line each plus a pointer. Only what the user decided or approved. A proposal of your own that the user has not answered goes under Awaiting User; if unsure a decision was final, put it under Open Questions. |
 | Deferred | Item plus trigger. |
+| Recent Setbacks | One entry per recent failure: what failed, each cause, what it affected, what was done or is planned. |
 | Gotchas | Symptom plus guard. A fact already recorded in a project file is referenced by file and section, not copied. |
 | Procedures | Anything this session will have to run again (a command, an agent spawn, a test run) with its exact settings, or a pointer to the file that holds them. |
 | Open Questions | |
@@ -51,7 +64,7 @@ Format each block below as a level-2 markdown heading (\`## <block name>\`), in 
 | Pointers | Things to re-read rather than recall, and any file this session created or changed that git does not track, with absolute paths. Keep a pointer to the source of any claim a later session may need to re-check (a log, a report, a transcript). Leave out a pointer that nothing depends on. |
 | Retired since last snapshot | Every item in the previous handoff (the one the session started from, if the conversation shows it) not carried forward, with a reason: done + sha, superseded, or no longer relevant. Omit if there was none. |
 
-Size: as short as it can be while still holding what a session with none of this conversation would need. If the detail would pass about 40k characters, keep the decisions, the next steps and the pointers whole and cut the narrative, and say in Pointers where the longer story is (a transcript, a report file). Use pointers, not copies, but point only at something that still exists after compaction: a file on disk, a commit, a URL. Something that exists only in this conversation (a tool result, an earlier message, an agent's reply) is copied in. Do not copy rules already in CLAUDE.md or memory.
+Use pointers, not copies, but point only at something that still exists after compaction: a file on disk, a commit, a URL. Something that exists only in this conversation (a tool result, an earlier message, an agent's reply) is copied in if the next session needs it. Do not copy rules already in CLAUDE.md or memory.
 
 ## Part 2: session-rules.md
 
@@ -63,7 +76,7 @@ Below is the current \`session-rules.md\`. Output the full updated file: add or 
 
 ## Facts gathered for you
 
-{{FOCUS_BLOCK}}{{UNSEEN_BLOCK}}Git status in the working folder (read-only, taken a moment ago):
+Git status in the working folder (read-only, taken a moment ago):
 
 <git>
 {{GIT}}
