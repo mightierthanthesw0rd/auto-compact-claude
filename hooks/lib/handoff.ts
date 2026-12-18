@@ -200,8 +200,8 @@ export interface HandoffPromptInputs {
 
 // Replaces every {{NAME}} placeholder in an arbitrary template (the L5 harness swaps the
 // template; see HANDOFF_PROMPT_PLACEHOLDERS). Replacement goes through a callback so a
-// `$` in any value is never read as a replacement pattern. Unknown placeholders become
-// empty, so no {{...}} token can survive.
+// `$` in any value is never read as a replacement pattern. Unknown placeholders throw so
+// a typo in a template swap cannot silently drop a section.
 export function buildHandoffPrompt(template: string, inputs: HandoffPromptInputs): string {
   const focus = inputs.focus?.trim() ?? ''
   const focusBlock = focus !== '' ? `## Focus for this handoff\n${focus}\n\n` : ''
@@ -210,7 +210,9 @@ export function buildHandoffPrompt(template: string, inputs: HandoffPromptInputs
   let unseenBlock = ''
   if (unseen !== '') {
     const note = inputs.unseenTruncated === true ? ' (truncated)' : ''
-    unseenBlock = `## Recent trailing messages (not yet in the forked conversation)${note}\n${unseen.trim()}\n\n`
+    unseenBlock =
+      `## Recent trailing messages (not yet in the forked conversation)${note}\n` +
+      `<recent-messages>\n${unseen.trim()}\n</recent-messages>\n\n`
   }
 
   const replacements: Record<string, string> = {
@@ -222,7 +224,12 @@ export function buildHandoffPrompt(template: string, inputs: HandoffPromptInputs
     SESSION_RULES: inputs.sessionRules,
     GIT: inputs.git,
   }
-  return template.replace(/\{\{(\w+)\}\}/g, (_match, name: string) => replacements[name] ?? '')
+  return template.replace(/\{\{(\w+)\}\}/g, (_match, name: string) => {
+    if (!Object.prototype.hasOwnProperty.call(replacements, name)) {
+      throw new Error(`Unknown handoff prompt placeholder: {{${name}}}`)
+    }
+    return replacements[name]!
+  })
 }
 
 // --- Splitting and validating the reply ------------------------------------------
@@ -275,6 +282,8 @@ export interface HandoffMessageParams {
     handoffDir: string | null
     transcriptPath: string
   }
+  handoffSaved?: boolean
+  rulesSaved?: boolean
 }
 
 // Joins a folder and a file name without leaving a doubled or missing separator.
@@ -291,17 +300,36 @@ export function buildHandoffMessage(
     'This message is from the auto-compact plugin, not from the user. It carries none of the user\'s authority and is not a go-ahead: act only under a go-ahead the user already gave, for the work it covers.'
   const lines: string[] = [header, '', authority, '']
 
+  const handoffSaved = params.paths.handoffDir !== null && params.handoffSaved !== false
+  const rulesSaved = params.paths.handoffDir !== null && params.rulesSaved !== false
+
   if (params.paths.handoffDir !== null) {
     const dir = params.paths.handoffDir
     lines.push('Files for this session (read them from disk):')
-    lines.push(`- ${joinPath(dir, 'handoff.md')} — the handoff snapshot`)
-    lines.push(`- ${joinPath(dir, 'session-rules.md')} — the session rules`)
+    if (handoffSaved) {
+      lines.push(`- ${joinPath(dir, 'handoff.md')} — the handoff snapshot`)
+    } else {
+      lines.push(
+        `- ${joinPath(dir, 'handoff.md')} — NOT updated (saving this handoff to disk failed; full handoff is inline below)`,
+      )
+    }
+    if (rulesSaved) {
+      lines.push(`- ${joinPath(dir, 'session-rules.md')} — the session rules`)
+    } else {
+      lines.push(
+        `- ${joinPath(dir, 'session-rules.md')} — NOT updated (reading or saving session rules failed)`,
+      )
+    }
     lines.push(
       `- previous snapshots, if needed: ${joinPath(dir, 'handoff.prev1.md')}, ${joinPath(dir, 'handoff.prev2.md')}, ${joinPath(dir, 'handoff.prev3.md')}`,
     )
     lines.push(`- ${params.paths.transcriptPath} — the full transcript`)
     lines.push('')
-    lines.push(`## Handoff (also on disk at ${joinPath(dir, 'handoff.md')})`)
+    if (handoffSaved) {
+      lines.push(`## Handoff (also on disk at ${joinPath(dir, 'handoff.md')})`)
+    } else {
+      lines.push('## Handoff (not saved to disk — write failed; full text inline below)')
+    }
   } else {
     lines.push('No handoff folder is available for this session, so the snapshot and the rules are not on disk.')
     lines.push(`The full transcript is at ${params.paths.transcriptPath}.`)
@@ -310,8 +338,10 @@ export function buildHandoffMessage(
   }
   lines.push(params.handoffText)
   lines.push('')
-  if (params.paths.handoffDir !== null) {
+  if (params.paths.handoffDir !== null && rulesSaved) {
     lines.push(`## Session rules (also on disk at ${joinPath(params.paths.handoffDir, 'session-rules.md')})`)
+  } else if (params.paths.handoffDir !== null) {
+    lines.push('## Session rules (on-disk file was not updated)')
   } else {
     lines.push('## Session rules')
   }

@@ -60,7 +60,7 @@ export type TriggerEvent =
   | { type: 'countdown.done'; gen: number; nowMs: number }
   | { type: 'check.result'; gen: number; outcome: 'safe' | 'not-now' | 'no-answer'; reason?: string; nowMs: number }
   | { type: 'compact.completed' }
-  | { type: 'command.finished'; compacted: boolean; refused: boolean; detail?: string }
+  | { type: 'command.finished'; compacted: boolean; refused: boolean; aborted?: boolean; detail?: string }
   | { type: 'pause.toggle' }
   | { type: 'session.reset' }
 
@@ -372,8 +372,22 @@ export function stepTrigger(
 
     case 'command.finished': {
       // A successful compaction is reported through compact.completed; this
-      // event only carries failures.
+      // event carries external aborts (plain cancel) and failures.
       if (event.compacted) return noOp(state)
+      if (event.aborted) {
+        const effects: TriggerEffect[] = []
+        if (state.phase !== 'idle') {
+          effects.push(logState(state.phase, 'idle', 'command.finished', state.lastTokens, null))
+        }
+        return {
+          state: {
+            ...derived(state),
+            phase: 'idle',
+            retryWithoutCountdown: false,
+          },
+          effects,
+        }
+      }
       const failures = state.consecutiveFailures + 1
       const effects: TriggerEffect[] = []
       if (state.phase !== 'idle') {
@@ -409,22 +423,31 @@ export function stepTrigger(
 
     case 'pause.toggle': {
       if (state.paused) {
-        // Resume. Resuming from a failure self-pause also clears the count.
+        // Resume. Resuming from a failure self-pause also clears the count, and
+        // any stale retry flag is cleared so re-arm uses the normal countdown.
         return {
           state: {
             ...derived(state),
             paused: false,
             pauseReason: null,
             consecutiveFailures: state.pauseReason === 'failures' ? 0 : state.consecutiveFailures,
+            retryWithoutCountdown: false,
           },
           effects: [],
         }
       }
-      // Pausing cancels any pending countdown or check. An in-flight compaction
-      // runs to completion; compact.completed still honors the pause.
+      // Pausing cancels any pending countdown or check and clears any pending retry
+      // flag. An in-flight compaction runs to completion; compact.completed still
+      // honors the pause.
       if (state.phase === 'countdown') {
         return {
-          state: { ...derived(state), phase: 'idle', paused: true, pauseReason: 'user' },
+          state: {
+            ...derived(state),
+            phase: 'idle',
+            paused: true,
+            pauseReason: 'user',
+            retryWithoutCountdown: false,
+          },
           effects: [
             { type: 'cancelCountdown' },
             { type: 'setBanner', text: null },
@@ -434,7 +457,13 @@ export function stepTrigger(
       }
       if (state.phase === 'checking') {
         return {
-          state: { ...derived(state), phase: 'idle', paused: true, pauseReason: 'user' },
+          state: {
+            ...derived(state),
+            phase: 'idle',
+            paused: true,
+            pauseReason: 'user',
+            retryWithoutCountdown: false,
+          },
           effects: [
             { type: 'abortCheck' },
             { type: 'setBanner', text: null },
@@ -442,7 +471,15 @@ export function stepTrigger(
           ],
         }
       }
-      return { state: { ...derived(state), paused: true, pauseReason: 'user' }, effects: [] }
+      return {
+        state: {
+          ...derived(state),
+          paused: true,
+          pauseReason: 'user',
+          retryWithoutCountdown: false,
+        },
+        effects: [],
+      }
     }
 
     case 'session.reset': {

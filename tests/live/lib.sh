@@ -4,10 +4,10 @@
 #   bash lib.sh prepare <sha>            detached copy of a commit; prints the folder to use as PLUGIN_DIR
 #   bash lib.sh cleanup <sha>            remove that copy
 #   bash lib.sh spend                    show the spend total and the stop rule
-#   bash lib.sh archive-lib <sha> <dir>  copy hooks/lib at <sha> into <dir> (what check.test.mjs imports)
+#   bash lib.sh archive-lib <sha> <dir>  copy hooks/lib and hooks/register.ts at <sha> into <dir> (what check.test.mjs reads)
 #
 # Needs: tmux, claude, git, python3, perl (all stock on this Mac), and bun to run the grader.
-# Writes nothing outside /private/tmp/ac-live-* and ~/.claude is only read.
+# Writes nothing outside /private/tmp/ac-live-* and the spend tally in $HOME/.local/state/auto-compact-live/; ~/.claude is only read.
 #
 # Variables the caller may set (all optional):
 #   PLUGIN_DIR   the plugin copy under test (default: the repo two levels above this folder,
@@ -15,7 +15,9 @@
 #   MODEL        default haiku
 #   SOFT HARD COUNTDOWN RETRY_TURNS RETRY_MINUTES LOOP_GUARD   plugin options (defaults 200000 350000 20 3 5 50000)
 #   PERM_MODE    default acceptEdits
-#   SPEND_CAP_STOP  default 8.50; SPEND_FILE; SPEND_UNKNOWN (default 0.25, counted when a cost could not be read)
+#   SPEND_CAP_STOP  the stop line; default and ceiling 8.50 (it can be lowered, never raised: a larger value is clamped to 8.50)
+#   SPEND_UNKNOWN   what a run counts when its cost could not be read; default and floor 0.25 (it can be raised, never lowered)
+#                   (the spend file is fixed at $HOME/.local/state/auto-compact-live/spend.txt and cannot be moved from the environment)
 #   BUN          the bun binary (default: bun on PATH, else /opt/homebrew/bin/bun)
 #   MAIN_REPO    repo that owns the commit for `prepare` (default: the repo this file is in)
 
@@ -23,9 +25,6 @@ LIVE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="${PLUGIN_DIR:-$(cd "$LIVE_DIR/../.." && pwd)}"
 MODEL="${MODEL:-haiku}"
 BUN="${BUN:-$(command -v bun || echo /opt/homebrew/bin/bun)}"
-SPEND_FILE="${SPEND_FILE:-/private/tmp/ac-live-spend.txt}"
-SPEND_CAP_STOP="${SPEND_CAP_STOP:-8.50}"
-SPEND_UNKNOWN="${SPEND_UNKNOWN:-0.25}"
 CODEWORD="CLAUDEMD-OTTER-5521"
 G=/usr/bin/grep
 
@@ -71,24 +70,77 @@ cleanup_src() { # cleanup_src <sha>
 
 archive_lib() { # archive_lib <sha> <dest>: hooks/lib at <sha>, for check.test.mjs (AC_LIB=<dest>/hooks/lib)
   local sha=${1:?sha} dest=${2:?dest}
-  mkdir -p "$dest" && git -C "$(_main_repo)" archive "$sha" hooks/lib | tar -x -C "$dest" && echo "$dest/hooks/lib"
+  # hooks/register.ts comes along too: check.test.mjs reads the plugin's real toast texts from it
+  mkdir -p "$dest" && git -C "$(_main_repo)" archive "$sha" hooks/lib hooks/register.ts | tar -x -C "$dest" && echo "$dest/hooks/lib"
 }
 
 # ---------------------------------------------------------------------------------------------
 # spend guard
+# The owner's rule: L1-L4 and L6 share a $10 cap; at $8.50 the tester stops and asks. So the stop line is fixed here and the
+# environment can only make it stricter; the tally lives where a reboot does not clear it and where the environment cannot
+# point it elsewhere. (A test that needs another file assigns these variables after sourcing this file.)
 # ---------------------------------------------------------------------------------------------
+SPEND_STOP_LIMIT=8.50
+SPEND_UNKNOWN_FLOOR=0.25
+SPEND_DIR="$HOME/.local/state/auto-compact-live"
+SPEND_FILE="$SPEND_DIR/spend.txt"
+SPEND_OLD_FILE=/private/tmp/ac-live-spend.txt   # where earlier versions kept the tally; carried over by spend_init
+
+_num_ok() { case "$1" in ''|.|*[!0-9.]*|*.*.*) return 1;; esac; return 0; }
+_clamp_cap() { # _clamp_cap <requested>: the request when it is a number not above the limit, else the limit
+  _num_ok "$1" || { echo "$SPEND_STOP_LIMIT"; return; }
+  awk -v v="$1" -v m="$SPEND_STOP_LIMIT" 'BEGIN { if (v + 0 > m + 0) v = m; printf "%.2f", v }'
+}
+_raise_unknown() { # _raise_unknown <requested>: the request when it is a number not below the floor, else the floor
+  _num_ok "$1" || { echo "$SPEND_UNKNOWN_FLOOR"; return; }
+  awk -v v="$1" -v m="$SPEND_UNKNOWN_FLOOR" 'BEGIN { if (v + 0 < m + 0) v = m; printf "%.2f", v }'
+}
+if [ -n "${SPEND_CAP_STOP:-}" ]; then
+  if ! _num_ok "$SPEND_CAP_STOP" || awk -v a="$SPEND_CAP_STOP" -v b="$SPEND_STOP_LIMIT" 'BEGIN { exit (a + 0 > b + 0) ? 0 : 1 }'; then
+    echo "lib.sh: SPEND_CAP_STOP=$SPEND_CAP_STOP is not a number at or below $SPEND_STOP_LIMIT; using $SPEND_STOP_LIMIT" >&2
+  fi
+fi
+SPEND_CAP_STOP=$(_clamp_cap "${SPEND_CAP_STOP:-$SPEND_STOP_LIMIT}")
+SPEND_UNKNOWN=$(_raise_unknown "${SPEND_UNKNOWN:-$SPEND_UNKNOWN_FLOOR}")
+
+spend_init() { # make the folder; carry over a tally the old /private/tmp location still holds (once: the old file is renamed). Returns 1 if the tally cannot be kept.
+  mkdir -p "$SPEND_DIR" 2>/dev/null && [ -w "$SPEND_DIR" ] || { echo "SPEND GUARD: cannot write $SPEND_DIR, so the spend total cannot be kept. Not starting." >&2; return 1; }
+  if [ -s "$SPEND_OLD_FILE" ]; then
+    local n; n=$(wc -l < "$SPEND_OLD_FILE" | tr -d ' ')
+    if cat "$SPEND_OLD_FILE" >> "$SPEND_FILE" && mv -f "$SPEND_OLD_FILE" "$SPEND_OLD_FILE.carried-over-$(date +%s)"; then
+      echo "spend: carried $n line(s) of the old tally from $SPEND_OLD_FILE into $SPEND_FILE" >&2
+    else
+      echo "SPEND GUARD: could not carry the old tally from $SPEND_OLD_FILE into $SPEND_FILE. Not starting." >&2; return 1
+    fi
+  fi
+  return 0
+}
 spend_total() {
+  spend_init || { echo 0; return 1; }
   [ -f "$SPEND_FILE" ] || { echo 0; return; }
   awk -v unk="$SPEND_UNKNOWN" '{ v=$NF; if (v=="?") s+=unk; else if (v ~ /^[0-9.]+$/) s+=v } END { printf "%.4f", s }' "$SPEND_FILE"
 }
-spend_guard() { # returns 1 (and says why) when the total has reached the stop line
-  local tot; tot=$(spend_total)
+spend_guard() { # returns 1 (and says why) when the total has reached the stop line, or the tally cannot be kept
+  local tot; spend_init || return 1
+  tot=$(spend_total)
   if awk -v t="$tot" -v c="$SPEND_CAP_STOP" 'BEGIN { exit (t >= c) ? 0 : 1 }'; then
     echo "SPEND GUARD: total so far \$$tot has reached the stop line \$$SPEND_CAP_STOP ($SPEND_FILE)." >&2
     echo "  L1-L4 and L6 share a \$10 cap. At \$8.50 the tester stops and asks the owner. Not starting." >&2
     return 1
   fi
   echo "spend so far \$$tot of the \$$SPEND_CAP_STOP stop line"
+}
+
+# merge_rc <a> <b>: the worse of two driver exit codes. 130/143 (interrupted) beat everything, 1 (FAIL or driver trouble) beats
+# 2 (INCONCLUSIVE: a target behaviour was not exercised, rerun) beats 0 (PASS); any other code counts as trouble (1).
+merge_rc() {
+  local a=${1:-0} b=${2:-0}
+  if [ "$a" -ge 130 ]; then echo "$a"
+  elif [ "$b" -ge 130 ]; then echo "$b"
+  elif [ "$a" = 1 ] || [ "$b" = 1 ]; then echo 1
+  elif [ "$a" = 2 ] || [ "$b" = 2 ]; then echo 2
+  elif [ "$a" = 0 ] && [ "$b" = 0 ]; then echo 0
+  else echo 1; fi
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -104,6 +156,10 @@ setup() {
   CFG_RETRY_TURNS=${RETRY_TURNS:-3}; CFG_RETRY_MINUTES=${RETRY_MINUTES:-5}; CFG_LOOP_GUARD=${LOOP_GUARD:-50000}
   CFG_PERM=${PERM_MODE:-acceptEdits}
   $T kill-server 2>/dev/null
+  RUN_OWNS_TMUX=0; RUN_SPEND_DONE=0; RUN_EXIT_REASON=aborted
+  trap _cleanup_run EXIT                       # a run that ends any other way than finish still stops its tmux session and records its spend
+  trap '_on_signal interrupted 130' INT
+  trap '_on_signal terminated 143' TERM
   rm -rf "$D"; mkdir -p "$D"; : > "$D/steps.txt"; : > "$D/facts.txt"; : > "$D/marks.txt"
   echo "The CLAUDE.md codeword is $CODEWORD. If asked for the CLAUDE.md codeword, answer with exactly that." > "$D/CLAUDE.md"
   printf 'debug*.log\ntick-*\npane-*\nsteps.txt\nfacts.txt\nmarks.txt\nac.txt\ncheck.txt\ncost.txt\n.run-start\n' > "$D/.gitignore"
@@ -302,7 +358,30 @@ transcript_has() { # transcript_has <ERE>: any row of the run's transcript match
 # ---------------------------------------------------------------------------------------------
 # start / abort
 # ---------------------------------------------------------------------------------------------
-abort_run() { step "ABORT: $*"; snap abort 2>/dev/null; [ -n "${TICK_PID:-}" ] && kill "$TICK_PID" 2>/dev/null; $T kill-server 2>/dev/null; fact aborted "$*"; }
+abort_run() {
+  step "ABORT: $*"; snap abort 2>/dev/null
+  # whatever this run spent before it stopped still counts
+  [ "${RUN_OWNS_TMUX:-0}" = 1 ] && [ "${RUN_SPEND_DONE:-0}" != 1 ] && record_spend aborted interrupt
+  [ -n "${TICK_PID:-}" ] && kill "$TICK_PID" 2>/dev/null
+  $T kill-server 2>/dev/null; RUN_OWNS_TMUX=0; fact aborted "$*"
+}
+
+# Cleanup when a driver is interrupted (Ctrl-C), terminated, or exits before finish: stop THIS run's tmux session (the one start
+# created, on this run's own socket) and record what it spent, so a stray claude does not keep running and spending unseen.
+# setup installs the traps in the run's own subshell. finish and abort_run clear RUN_OWNS_TMUX, so a normal end does nothing here.
+RUN_OWNS_TMUX=0; RUN_SPEND_DONE=0; RUN_EXIT_REASON=aborted
+_on_signal() { RUN_EXIT_REASON=$1; step "received $1: cleaning up"; exit "$2"; }
+_cleanup_run() {
+  trap - EXIT INT TERM
+  if [ "${RUN_OWNS_TMUX:-0}" = 1 ]; then
+    step "cleanup: the run ended before finish ($RUN_EXIT_REASON); stopping its tmux session and recording its spend"
+    [ "${RUN_SPEND_DONE:-0}" = 1 ] || record_spend "$RUN_EXIT_REASON" interrupt
+    [ -n "${TICK_PID:-}" ] && kill "$TICK_PID" 2>/dev/null
+    $T kill-session -t "$SES" 2>/dev/null; $T kill-server 2>/dev/null
+    RUN_OWNS_TMUX=0
+  fi
+  return 0
+}
 
 _loadfield() { echo "$LOADLINE" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
 _norm_path() { local p=${1%/}; [ -d "$p" ] && p=$(cd "$p" && pwd -P); echo "${p#/private}"; }
@@ -310,12 +389,17 @@ _norm_path() { local p=${1%/}; [ -d "$p" ] && p=$(cd "$p" && pwd -P); echo "${p#
 start() { # start: spend guard, launch claude in tmux, wait for the plugin's load line, verify root and options
   spend_guard || return 1
   [ -d "$PLUGIN_DIR" ] || { step "start: PLUGIN_DIR $PLUGIN_DIR is not a folder"; return 1; }
-  local PD i PN LL mism="" resume=""
+  local PD i PN LL mism="" launch kv
   PD=$(cd "$PLUGIN_DIR" && pwd -P)
-  [ -n "${RESUME:-}" ] && resume="--resume $RESUME"
+  # The command line tmux hands to a shell: every path and value is shell-quoted (a PLUGIN_DIR with a space must still launch).
+  launch="cd $(printf '%q' "$D") && env"
+  for kv in $EXTRA_ENV; do launch="$launch $(printf '%q' "$kv")"; done   # EXTRA_ENV is a list of NAME=value words
+  launch="$launch claude --plugin-dir $(printf '%q' "$PD") --debug-file $(printf '%q' "$LOG") --settings $(printf '%q' "$D/settings.json") --model $(printf '%q' "$MODEL")"
+  [ -n "${RESUME:-}" ] && launch="$launch --resume $(printf '%q' "$RESUME")"
   $T kill-server 2>/dev/null
-  step "start: claude --plugin-dir $PD --model $MODEL $resume (env: ${EXTRA_ENV:--})"
-  $T new-session -d -s $SES -x 200 -y 60 "cd $D && env $EXTRA_ENV claude --plugin-dir $PD --debug-file $LOG --settings $D/settings.json --model $MODEL $resume"
+  step "start: claude --plugin-dir $PD --model $MODEL ${RESUME:+--resume $RESUME} (env: ${EXTRA_ENV:--})"
+  if ! $T new-session -d -s "$SES" -x 200 -y 60 "$launch"; then step "start: tmux new-session failed"; return 1; fi
+  RUN_OWNS_TMUX=1; RUN_SPEND_DONE=0
   [ "${NO_TICKS:-0}" = 1 ] || tick_snaps "${TICK_SECONDS:-1800}"
   for i in $(seq 1 60); do
     PN=$($T capture-pane -p -t $SES 2>/dev/null)
@@ -363,23 +447,37 @@ scratch_root_from_log() { # scratch_root_from_log <debug.log>: prints /private/t
 # ---------------------------------------------------------------------------------------------
 # cost, finish
 # ---------------------------------------------------------------------------------------------
-record_spend() { # record_spend <label>: /cost, parse the dollar total, append to the spend file. Leaves the process running.
-  local label=${1:-final} amt
-  typein "/cost"; sleep 3; snap "cost-$label"
-  amt=$(sed -n 's/.*[Ee]stimated cost:[^$]*\$\([0-9][0-9,.]*\).*/\1/p' "$D/pane-cost-$label.txt" | head -1 | tr -d ',')
-  [ -n "$amt" ] || amt=$(sed -n 's/.*[Tt]otal cost:[^$]*\$\([0-9][0-9,.]*\).*/\1/p' "$D/pane-cost-$label.txt" | head -1 | tr -d ',')
-  if [ -z "$amt" ]; then amt='?'; step "WARNING: no dollar amount in pane-cost-$label.txt; the spend guard will count \$$SPEND_UNKNOWN"; fi
+record_spend() { # record_spend <label> [interrupt]: /cost, parse the dollar total, append to the spend file. Leaves claude running.
+  # The label final/aborted/interrupted/terminated closes the run's account; phase labels (L3b's first process) do not.
+  # "interrupt" means a turn may still be running: stop it first (Escape), since /cost typed into a busy pane shows nothing in time.
+  local label=${1:-final} how=${2:-} amt="" try
+  spend_init || step "WARNING: the spend tally cannot be kept"
+  if $T has-session -t "$SES" 2>/dev/null; then
+    if [ "$how" = interrupt ]; then $T send-keys -t "$SES" Escape 2>/dev/null; sleep 1.5
+    else wait_idle 45 2 || step "record_spend: the pane was still busy after 45 s; /cost may not show in time"; fi
+    typein "/cost"; sleep 3; snap "cost-$label"
+    for try in 1 2; do
+      amt=$(sed -n 's/.*[Ee]stimated cost:[^$]*\$\([0-9][0-9,.]*\).*/\1/p' "$D/pane-cost-$label.txt" | head -1 | tr -d ',')
+      [ -n "$amt" ] || amt=$(sed -n 's/.*[Tt]otal cost:[^$]*\$\([0-9][0-9,.]*\).*/\1/p' "$D/pane-cost-$label.txt" | head -1 | tr -d ',')
+      [ -n "$amt" ] && break
+      [ "$try" = 1 ] && { step "record_spend: no dollar amount yet, looking again in 4 s"; sleep 4; snap "cost-$label"; }
+    done
+    $T send-keys -t "$SES" Escape 2>/dev/null; sleep 0.5
+  else
+    step "record_spend: the tmux session is gone, so the cost cannot be read"
+  fi
+  if [ -z "$amt" ]; then amt='?'; step "WARNING: no dollar amount for $label; the spend guard will count \$$SPEND_UNKNOWN"; fi
   echo "$label $amt" >> "$D/cost.txt"
   local tag=$TESTID; [ "$label" = final ] || tag=$TESTID-$label
   echo "$(date +%F) $tag $amt" >> "$SPEND_FILE"
-  $T send-keys -t $SES Escape 2>/dev/null; sleep 0.5
+  case "$label" in final|aborted|interrupted|terminated) RUN_SPEND_DONE=1;; esac
   step "cost $label = \$$amt (total now \$$(spend_total))"
 }
 
 finish() { # finish: cost, stop tmux, collect the log extract + transcript + handoff, run the grader
   record_spend final
   [ -n "${TICK_PID:-}" ] && kill "$TICK_PID" 2>/dev/null
-  $T kill-server 2>/dev/null
+  $T kill-server 2>/dev/null; RUN_OWNS_TMUX=0
   step end; sleep 1
   $G -aE '\[auto-compact\]|compact_boundary|API Error|session\.compact|\$\.model\.fork|[Cc]ompact' "$LOG" > "$D/ac.txt" 2>/dev/null
   step "ac.txt: $(wc -l < "$D/ac.txt" | tr -d ' ') lines"
@@ -433,6 +531,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     cleanup) cleanup_src "${2:-}";;
     spend) echo "total \$$(spend_total) of the \$$SPEND_CAP_STOP stop line (file: $SPEND_FILE)"; [ -f "$SPEND_FILE" ] && cat "$SPEND_FILE";;
     archive-lib) archive_lib "${2:-}" "${3:-}";;
-    *) sed -n '2,8p' "$0"; exit 2;;
+    *) sed -n '2,8p' "$0"; exit 64;;
   esac
 fi

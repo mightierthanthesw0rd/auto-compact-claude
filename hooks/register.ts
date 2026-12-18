@@ -52,6 +52,7 @@ import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
 export const PLUGIN_VERSION = '1.0.0'
 export const SAFETY_CHECK_TIMEOUT_MS = 30_000
 export const HANDOFF_TIMEOUT_MS = 240_000
+export const COMPACT_LAUNCH_DELAY_MS = 1_000
 export const PAUSE_COMMAND = 'auto-compact:pause'
 
 const GIT_TIMEOUT_MS = 5_000
@@ -70,10 +71,13 @@ let perTurnCompactions = 0
 let compactCallSeq = 0
 let ownCompactActive = false
 let ownCompactSawCompaction = false
+let ownCompactAborted = false
+let triggerBannerText: string | null = null
 
 let triggerState: TriggerState = createInitialState()
 let countdownTimer: Timer | null = null
 let countdownMeta: { seconds: number; gen: number; tokens: number } | null = null
+let compactDelayTimer: Timer | null = null
 let checkAbort: AbortController | null = null
 let checkTimer: Timer | null = null
 
@@ -321,9 +325,23 @@ async function runSafetyCheck($: Api, gen: number): Promise<void> {
   }
 }
 
+function cancelCompactDelaySilent(): boolean {
+  if (compactDelayTimer !== null) {
+    try {
+      compactDelayTimer.cancel()
+    } catch {
+      // Ignore cancel errors.
+    }
+    compactDelayTimer = null
+    return true
+  }
+  return false
+}
+
 async function runCompactCommand($: Api): Promise<void> {
   ownCompactActive = true
   ownCompactSawCompaction = false
+  ownCompactAborted = false
   let refused = false
   let detail: string | undefined
   try {
@@ -342,7 +360,9 @@ async function runCompactCommand($: Api): Promise<void> {
   }
 
   const compacted = ownCompactSawCompaction
+  const aborted = ownCompactAborted
   ownCompactSawCompaction = false
+  ownCompactAborted = false
 
   if (compacted) {
     debug($, () =>
@@ -352,6 +372,24 @@ async function runCompactCommand($: Api): Promise<void> {
       }),
     )
     await dispatchTrigger($, { type: 'command.finished', compacted: true, refused: false })
+    return
+  }
+
+  if (aborted) {
+    await dispatchTrigger($, {
+      type: 'command.finished',
+      compacted: false,
+      refused: false,
+      aborted: true,
+      detail,
+    })
+    debug($, () =>
+      formatTriggerCommandLine(loadId, {
+        result: 'aborted',
+        failures: triggerState.consecutiveFailures,
+        detail,
+      }),
+    )
     return
   }
 
@@ -393,9 +431,18 @@ async function runTriggerEffect($: Api, effect: TriggerEffect): Promise<void> {
       abortSafetyCheck()
       return
     case 'runCompact':
-      void runCompactCommand($)
+      // Always issue $.command.run from a timer after the current hook settles:
+      // the host rejects $.command.run while a turn-awaited hook (e.g. turn.complete)
+      // is still pending (host-facts row 10).
+      cancelCompactDelaySilent()
+      compactDelayTimer = $.clock.after(COMPACT_LAUNCH_DELAY_MS, () => {
+        compactDelayTimer = null
+        if (triggerState.phase !== 'compacting' || triggerState.paused) return
+        void runCompactCommand($)
+      })
       return
     case 'setBanner':
+      triggerBannerText = effect.text
       await setBanner($, effect.text)
       return
     case 'toast':
@@ -475,7 +522,9 @@ async function persistHandoffFiles(
   part1: string,
   part2: string | null,
   part2Usable: boolean,
-): Promise<void> {
+  rulesReadable: boolean,
+  rulesReadError: string | undefined,
+): Promise<{ handoffSaved: boolean; rulesSaved: boolean }> {
   if (handoffDir === null) {
     debug($, () =>
       formatCompactFilesLine(loadId, callId, {
@@ -484,13 +533,14 @@ async function persistHandoffFiles(
         rules: 'skipped',
       }),
     )
-    return
+    return { handoffSaved: false, rulesSaved: false }
   }
 
   let rotation: 'ok' | 'skipped' | 'error' = 'skipped'
   let handoff: 'ok' | 'skipped' | 'error' = 'skipped'
-  let rules: 'written' | 'kept' | 'skipped' | 'error' = 'kept'
-  let ioError: string | undefined
+  let rules: 'written' | 'kept' | 'skipped' | 'error' = rulesReadable ? 'kept' : 'error'
+  let ioError: string | undefined =
+    rulesReadError !== undefined ? `read rules: ${rulesReadError}` : undefined
 
   try {
     if (await $.fs.exists(handoffDir)) {
@@ -506,18 +556,20 @@ async function persistHandoffFiles(
     }
   } catch (err) {
     rotation = 'error'
-    ioError = `rotation: ${errMsg(err)}`
+    ioError = ioError === undefined ? `rotation: ${errMsg(err)}` : `${ioError}; rotation: ${errMsg(err)}`
   }
 
-  try {
-    await $.fs.write(joinPath(handoffDir, 'handoff.md'), part1)
-    handoff = 'ok'
-  } catch (err) {
-    handoff = 'error'
-    ioError = ioError === undefined ? `handoff: ${errMsg(err)}` : `${ioError}; handoff: ${errMsg(err)}`
+  if (rotation !== 'error') {
+    try {
+      await $.fs.write(joinPath(handoffDir, 'handoff.md'), part1)
+      handoff = 'ok'
+    } catch (err) {
+      handoff = 'error'
+      ioError = ioError === undefined ? `handoff: ${errMsg(err)}` : `${ioError}; handoff: ${errMsg(err)}`
+    }
   }
 
-  if (part2Usable && part2 !== null) {
+  if (rulesReadable && part2Usable && part2 !== null) {
     try {
       await $.fs.write(joinPath(handoffDir, 'session-rules.md'), part2)
       rules = 'written'
@@ -537,6 +589,10 @@ async function persistHandoffFiles(
   )
   if (ioError !== undefined) {
     safeToast($, 'auto-compact: handoff succeeded, but saving files failed')
+  }
+  return {
+    handoffSaved: handoff === 'ok',
+    rulesSaved: rulesReadable && rules !== 'error',
   }
 }
 
@@ -599,8 +655,9 @@ async function runFallback(
   })
   const messages: SessionMessage[] = [...res.messages, pointerMsg]
   safeToast($, `auto-compact: handoff failed (${reason}); used built-in compaction`)
-  perTurnCompactions += 1
+  if (e.trigger === 'auto') perTurnCompactions += 1
   if (ownCompactActive) ownCompactSawCompaction = true
+  cancelCompactDelaySilent()
   await dispatchTrigger($, { type: 'compact.completed' })
   debug($, () =>
     formatCompactReturnLine(loadId, callId, {
@@ -668,10 +725,17 @@ async function handleSessionCompact(
         path: 'no-surface-passthrough',
       }),
     )
-    return next(e)
+    const res = await next(e)
+    if (typeof res.skip !== 'string') {
+      if (e.trigger === 'auto') perTurnCompactions += 1
+      if (ownCompactActive) ownCompactSawCompaction = true
+      cancelCompactDelaySilent()
+      await dispatchTrigger($, { type: 'compact.completed' })
+    }
+    return res
   }
 
-  if (perTurnCompactions >= 1) {
+  if (e.trigger === 'auto' && perTurnCompactions >= 1) {
     debug($, () =>
       formatCompactEntryLine(loadId, callId, {
         trigger: e.trigger,
@@ -700,6 +764,7 @@ async function handleSessionCompact(
 
   const promptTrigger = e.trigger
   let info: SessionInfo | null = null
+  let fallbackReason: string | null = null
   await setBanner($, WRITING_BANNER)
   try {
     info = await safeSessionInfo($)
@@ -723,10 +788,17 @@ async function handleSessionCompact(
     }
 
     let existingRules = ''
+    let rulesReadable = true
+    let rulesReadError: string | undefined
     if (handoffDir !== null) {
+      const rulesPath = joinPath(handoffDir, 'session-rules.md')
       try {
-        existingRules = await $.fs.read(joinPath(handoffDir, 'session-rules.md'))
-      } catch {
+        if (await $.fs.exists(rulesPath)) {
+          existingRules = await $.fs.read(rulesPath)
+        }
+      } catch (err) {
+        rulesReadable = false
+        rulesReadError = errMsg(err)
         existingRules = ''
       }
     }
@@ -803,6 +875,7 @@ async function handleSessionCompact(
     const outputTokens = 'usage' in forkResult ? forkResult.usage.output_tokens : null
 
     if (externalAbort) {
+      if (ownCompactActive) ownCompactAborted = true
       debug($, () =>
         formatCompactForkLine(loadId, callId, {
           ms: elapsedMs,
@@ -846,65 +919,81 @@ async function handleSessionCompact(
           validHandoff: false,
         }),
       )
-      return await runFallback($, e, next, callId, failReason, info)
+      fallbackReason = failReason
+    } else {
+      const split = splitHandoffReply(forkResult.text)
+      const valid = isValidHandoff(split.part1)
+      debug($, () =>
+        formatCompactForkLine(loadId, callId, {
+          ms: elapsedMs,
+          result: 'answered',
+          abortBy: 'none',
+          replyChars: forkResult.text.length,
+          outputTokens,
+          delimiterFound: split.delimiterFound,
+          part1Chars: split.part1.length,
+          part2Chars: split.part2?.length ?? 0,
+          part2Usable: split.part2Usable,
+          validHandoff: valid,
+        }),
+      )
+
+      if (!valid) {
+        fallbackReason = 'invalid-handoff'
+      } else {
+        const persisted = await persistHandoffFiles(
+          $,
+          callId,
+          handoffDir,
+          split.part1,
+          split.part2,
+          split.part2Usable,
+          rulesReadable,
+          rulesReadError,
+        )
+
+        const finalRules =
+          rulesReadable && split.part2Usable && split.part2 !== null ? split.part2 : existingRules
+        const handoffMsg: SessionMessage = buildHandoffMessage({
+          now,
+          trigger: promptTrigger,
+          tokens: tokensLabel,
+          handoffText: split.part1,
+          sessionRulesText: finalRules,
+          paths: { handoffDir, transcriptPath },
+          handoffSaved: persisted.handoffSaved,
+          rulesSaved: persisted.rulesSaved,
+        })
+        const out: SessionMessage[] = [handoffMsg, ...trailing.midTurnSuffix]
+        if (e.trigger === 'auto') perTurnCompactions += 1
+        if (ownCompactActive) ownCompactSawCompaction = true
+        cancelCompactDelaySilent()
+        await dispatchTrigger($, { type: 'compact.completed' })
+        debug($, () =>
+          formatCompactReturnLine(loadId, callId, {
+            kind: 'handoff',
+            messages: out.length,
+            nextResult: 'none',
+            pointerAdded: false,
+          }),
+        )
+        return { messages: out }
+      }
     }
-
-    const split = splitHandoffReply(forkResult.text)
-    const valid = isValidHandoff(split.part1)
-    debug($, () =>
-      formatCompactForkLine(loadId, callId, {
-        ms: elapsedMs,
-        result: 'answered',
-        abortBy: 'none',
-        replyChars: forkResult.text.length,
-        outputTokens,
-        delimiterFound: split.delimiterFound,
-        part1Chars: split.part1.length,
-        part2Chars: split.part2?.length ?? 0,
-        part2Usable: split.part2Usable,
-        validHandoff: valid,
-      }),
-    )
-
-    if (!valid) {
-      return await runFallback($, e, next, callId, 'invalid-handoff', info)
-    }
-
-    await persistHandoffFiles($, callId, handoffDir, split.part1, split.part2, split.part2Usable)
-
-    const finalRules = split.part2Usable && split.part2 !== null ? split.part2 : existingRules
-    const handoffMsg: SessionMessage = buildHandoffMessage({
-      now,
-      trigger: promptTrigger,
-      tokens: tokensLabel,
-      handoffText: split.part1,
-      sessionRulesText: finalRules,
-      paths: { handoffDir, transcriptPath },
-    })
-    const out: SessionMessage[] = [handoffMsg, ...trailing.midTurnSuffix]
-    perTurnCompactions += 1
-    if (ownCompactActive) ownCompactSawCompaction = true
-    await dispatchTrigger($, { type: 'compact.completed' })
-    debug($, () =>
-      formatCompactReturnLine(loadId, callId, {
-        kind: 'handoff',
-        messages: out.length,
-        nextResult: 'none',
-        pointerAdded: false,
-      }),
-    )
-    return { messages: out }
   } catch (err) {
-    return await runFallback($, e, next, callId, `error: ${errMsg(err)}`, info)
+    fallbackReason = `error: ${errMsg(err)}`
   } finally {
-    await setBanner($, null)
+    await setBanner($, triggerBannerText)
   }
+
+  return await runFallback($, e, next, callId, fallbackReason ?? 'unknown', info)
 }
 
 // --- Registration ------------------------------------------------------------------
 
 export const register: Register = (on, options) => {
   cancelCountdownSilent()
+  cancelCompactDelaySilent()
   abortSafetyCheck()
   cfg = normalizeConfig(options)
   loadId = Math.random().toString(16).slice(2, 6).padEnd(4, '0')
@@ -914,11 +1003,17 @@ export const register: Register = (on, options) => {
   compactCallSeq = 0
   ownCompactActive = false
   ownCompactSawCompaction = false
+  ownCompactAborted = false
+  triggerBannerText = null
   triggerState = createInitialState()
 
-  on('session.start', ($, e, next) => {
+  on('session.start', async ($, e, next) => {
     interactive = e.isInteractive
     cwd = e.cwd
+    if (triggerState.phase === 'idle') {
+      triggerBannerText = null
+      await setBanner($, null)
+    }
     debug($, () =>
       formatLoadLine(loadId, {
         version: PLUGIN_VERSION,
@@ -940,6 +1035,15 @@ export const register: Register = (on, options) => {
       perTurnCompactions = 0
       if (await active($)) {
         try {
+          if (cancelCompactDelaySilent() && triggerState.phase === 'compacting') {
+            await dispatchTrigger($, {
+              type: 'command.finished',
+              compacted: false,
+              refused: false,
+              aborted: true,
+              detail: 'cancelled before launch by turn.start',
+            })
+          }
           await dispatchTrigger($, { type: 'turn.start', isMainAgent: true })
         } catch {
           // Never break host turn.start.
@@ -976,18 +1080,42 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('session.compact', ($, e, next) => handleSessionCompact($, e, next).catch(() => next(e)))
+  on('session.compact', ($, e, next) => {
+    let nextCalled = false
+    const guardedNext: CompactNext = (input) => {
+      nextCalled = true
+      return next(input)
+    }
+    return handleSessionCompact($, e, guardedNext).catch((err) => {
+      if (nextCalled) throw err
+      nextCalled = true
+      return next(e)
+    })
+  })
 
   on('command.run', { command: PAUSE_COMMAND }, async ($, e, next) => {
     if (!(await active($))) return next(e)
+    const cancelledPendingCompact = cancelCompactDelaySilent()
     await dispatchTrigger($, { type: 'pause.toggle' })
+    if (cancelledPendingCompact && triggerState.phase === 'compacting') {
+      await dispatchTrigger($, {
+        type: 'command.finished',
+        compacted: false,
+        refused: false,
+        aborted: true,
+        detail: 'cancelled before launch by pause.toggle',
+      })
+    }
     debug($, () =>
       formatTriggerPauseLine(loadId, {
         action: triggerState.paused ? 'paused' : 'resumed',
         failures: triggerState.consecutiveFailures,
       }),
     )
-    return { isTextDisplayOnly: true, text: '' }
+    return {
+      isTextDisplayOnly: true,
+      text: triggerState.paused ? 'Auto-compact paused' : 'Auto-compact resumed',
+    }
   })
 
   on('session.end', async ($, e, next) => {
@@ -995,12 +1123,16 @@ export const register: Register = (on, options) => {
       if (e.reason === 'clear' || e.reason === 'resume') {
         const wasPaused = triggerState.paused
         perTurnCompactions = 0
+        cancelCompactDelaySilent()
         debug($, () => formatTriggerResetLine(loadId, { reason: e.reason, wasPaused }))
         await dispatchTrigger($, { type: 'session.reset' })
       } else if (e.reason === 'unload') {
         const wasPaused = triggerState.paused
         cancelCountdownAndLog($)
+        cancelCompactDelaySilent()
         abortSafetyCheck()
+        triggerBannerText = null
+        await setBanner($, null)
         debug($, () => formatTriggerResetLine(loadId, { reason: 'unload', wasPaused }))
       }
     } catch {

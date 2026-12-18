@@ -11,13 +11,15 @@
 #   d  a message typed the moment the check starts aborts the check (no compaction from that check).
 #   e  our own check timeout (1 ms) ends the check with no answer and a backoff.
 # Env: PLUGIN_DIR (the plugin copy under test; default: the repo two folders above this one),
-#      MODEL (default haiku), SPEND_CAP_STOP (default 8.50), BUN. One run takes about 1-3 minutes.
+#      MODEL (default haiku), SPEND_CAP_STOP (can only lower the 8.50 stop line), BUN. One run takes about 1-3 minutes.
+#      Exit code: 0 = every run PASSed, 1 = a run FAILed (or the driver itself failed), 2 = INCONCLUSIVE (no FAIL, but a run did not
+#      exercise its target: rerun it; a run only counts as a pass at exit 0), 64 = bad usage, 130/143 = interrupted (cleaned up).
 # Results land in /private/tmp/ac-live-L2-<run>/ (steps.txt, facts.txt, debug.log, ac.txt, check.txt, panes).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib.sh"
 
-usage() { sed -n '2,15p' "$0"; exit 2; }
+usage() { sed -n '2,17p' "$0"; exit 64; }
 [ $# -ge 1 ] || usage
 command -v tmux >/dev/null || { echo "tmux not found (brew install tmux)"; exit 1; }
 
@@ -122,12 +124,14 @@ l2e() (
 rc=0
 for which in $(if [ "$1" = all ]; then echo a b c d e; else echo "$@"; fi); do
   case $which in
-    a) l2a || rc=1;;
-    b) l2b || rc=1;;
-    c) l2c || rc=1;;
-    d) l2d || rc=1;;
-    e) l2e || rc=1;;
+    a) l2a; r=$?;;
+    b) l2b; r=$?;;
+    c) l2c; r=$?;;
+    d) l2d; r=$?;;
+    e) l2e; r=$?;;
     *) usage;;
   esac
+  rc=$(merge_rc "$rc" "$r")
+  [ "$r" -ge 130 ] && break   # interrupted: do not start the next sub-run
 done
 exit $rc

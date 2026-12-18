@@ -34,10 +34,39 @@ describe('HANDOFF_PROMPT_TEMPLATE placeholders', () => {
     }
   })
 
+  // M7: the set of {{\w+}} names in the template equals HANDOFF_PROMPT_PLACEHOLDERS,
+  // in both directions: nothing the template uses is unlocked, nothing locked is unused.
+  test('M7 the {{\\w+}} names in the template are exactly HANDOFF_PROMPT_PLACEHOLDERS', () => {
+    const inTemplate = [...new Set([...HANDOFF_PROMPT_TEMPLATE.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1] as string))]
+    const locked = [...HANDOFF_PROMPT_PLACEHOLDERS]
+    // Template -> locked: every name the template uses is locked.
+    for (const name of inTemplate) {
+      expect(locked).toContain(name)
+    }
+    // Locked -> template: every locked name is used by the template.
+    for (const name of locked) {
+      expect(inTemplate).toContain(name)
+    }
+    expect([...inTemplate].sort()).toEqual([...locked].sort())
+  })
+
   test('building with the template and sample inputs leaves zero {{...}} tokens', () => {
     const out = buildHandoffPrompt(HANDOFF_PROMPT_TEMPLATE, SAMPLE_INPUTS)
     expect(out.match(/\{\{[^{}]*\}\}/)).toBeNull()
     expect(out.length).toBeGreaterThan(0)
+  })
+
+  // M7: every sentinel in SAMPLE_INPUTS reaches the rendered prompt, so no input can
+  // be silently dropped by a template that stops referencing a placeholder.
+  test('M7 every SAMPLE_INPUTS sentinel appears in the rendered prompt', () => {
+    const out = buildHandoffPrompt(HANDOFF_PROMPT_TEMPLATE, SAMPLE_INPUTS)
+    expect(out).toContain(SAMPLE_INPUTS.now)
+    expect(out).toContain(SAMPLE_INPUTS.tokens)
+    expect(out).toContain(SAMPLE_INPUTS.trigger)
+    expect(out).toContain(SAMPLE_INPUTS.focus ?? '')
+    expect(out).toContain(SAMPLE_INPUTS.unseenText ?? '')
+    expect(out).toContain(SAMPLE_INPUTS.sessionRules)
+    expect(out).toContain(SAMPLE_INPUTS.git)
   })
 })
 

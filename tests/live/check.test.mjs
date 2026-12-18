@@ -4,12 +4,12 @@
 // schema breaks these tests. The fixed message texts the transcript checks look for come from the real
 // hooks/lib/handoff.ts. Where is that code? AC_LIB names the folder (bash lib.sh archive-lib <sha> <dir> makes one
 // from a commit; inside the plugin repo at tests/live/ the default ../../hooks/lib is used).
-import { describe, expect, test } from 'bun:test'
+import { afterAll, describe, expect, test } from 'bun:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseDebugLog, loadRun, runChecks, formatResult, findSequence, configuredRetryTurns, compactionReset } from './check.mjs'
+import { parseDebugLog, loadRun, runChecks, formatResult, findSequence, configuredRetryTurns, compactionReset, summarize, TOAST_RE, hostCommandLines } from './check.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const LIB = [process.env.AC_LIB, path.resolve(here, '../../hooks/lib')].filter(Boolean).find((d) => fs.existsSync(path.join(d, 'log.ts')))
@@ -39,8 +39,18 @@ function mkLog(entries) {
 }
 
 let counter = 0
+const TMP_BASE = process.env.AC_TEST_TMP ?? os.tmpdir()
+const madeDirs = [] // every folder this file makes; removed in afterAll so a test run leaves nothing behind
+const mkTmp = (prefix) => {
+  const d = fs.mkdtempSync(path.join(TMP_BASE, prefix))
+  madeDirs.push(d)
+  return d
+}
+afterAll(() => {
+  for (const d of madeDirs) fs.rmSync(d, { recursive: true, force: true })
+})
 function mkRun({ log = '', transcript = null, facts = {}, marks = {}, handoff = null, files = {}, panes = {} }) {
-  const dir = fs.mkdtempSync(path.join(process.env.AC_TEST_TMP ?? os.tmpdir(), `ac-check-test-${++counter}-`))
+  const dir = mkTmp(`ac-check-test-${++counter}-`)
   fs.writeFileSync(path.join(dir, 'debug.log'), log)
   const f = { ...facts }
   if (transcript) {
@@ -85,12 +95,15 @@ const cancelCd = () => cd('cancel')
 const guard = (action = 'baseline') => F.formatTriggerLoopGuardLine(ID, { action, tokens: 52000, baseline: 52000, guard: 900000 })
 const entry = (call, o = {}) => F.formatCompactEntryLine(ID, call, { trigger: 'manual', ownCompact: true, hasAgent: false, precompute: false, present: true, turnCount: 0, path: 'fork', ...o })
 const gather = (call, o = {}) => F.formatCompactGatherLine(ID, call, { hasScratchpad: true, rulesChars: 0, git: 'ok', unseenCount: 1, unseenChars: 60, unseenCut: false, suffixCount: 0, toolResultCount: 0, ...o })
-const fork = (call, o = {}) => F.formatCompactForkLine(ID, call, { ms: 9000, result: 'ok', abortBy: 'none', replyChars: 900, outputTokens: 400, delimiterFound: true, part1Chars: 700, part2Chars: 150, part2Usable: true, validHandoff: true, ...o })
+const fork = (call, o = {}) => F.formatCompactForkLine(ID, call, { ms: 9000, result: 'answered', abortBy: 'none', replyChars: 900, outputTokens: 400, delimiterFound: true, part1Chars: 700, part2Chars: 150, part2Usable: true, validHandoff: true, ...o })
 const files = (call, o = {}) => F.formatCompactFilesLine(ID, call, { rotation: 'ok', handoff: 'ok', rules: 'written', ...o })
 const ret = (call, o = {}) => F.formatCompactReturnLine(ID, call, { kind: 'handoff', messages: 1, nextResult: 'compacted', pointerAdded: false, ...o })
 
 const handoffText = (extra = 'PELICAN-3071') =>
   H.buildHandoffMessage({ now: '2026-12-17T22:00:30Z', trigger: 'plugin', tokens: '21000', handoffText: `## Task State\nFINAL-REPLY was ${extra}`, sessionRulesText: '- none', paths: { handoffDir: '/private/tmp/x/scratchpad/auto-compact', transcriptPath: '/x/t.jsonl' } }).text
+// the plugin's real toast texts, built the way register.ts builds them (a drift guard below checks them against register.ts)
+const FALLBACK_TOAST = (reason = 'invalid-handoff') => `auto-compact: handoff failed (${reason}); used built-in compaction`
+const FILES_TOAST = 'auto-compact: handoff succeeded, but saving files failed'
 const pointerText = () => H.buildFallbackPointerMessage({ reason: 'nothing-to-fork', handoffDir: null, lastHandoffMtimeIso: null, transcriptPath: '/x/t.jsonl' }).text
 
 // transcript rows
@@ -106,13 +119,14 @@ function l1aPass(o = {}) {
     { t: 10, line: state('idle', 'countdown', 'turn.complete') },
     cd('start'),
     { t: 18, line: cd('done') },
-    state('countdown', 'checking', 'timer'),
+    state('countdown', 'checking', 'countdown.done'),
     chkStart(),
     { t: 20, line: chkEnd('safe', 'ok') },
-    state('checking', 'compacting', 'check.end'),
-    { t: 20.5, line: entry('c1') },
+    state('checking', 'compacting', 'check.result'),
+    ...(o.pre ?? []),
+    { t: 20.5, line: o.entry ?? entry('c1') },
     F.formatCompactUsageLine(ID, 'c1', { status: 'unavailable', tokens: null }),
-    gather('c1'),
+    o.gather ?? gather('c1'),
     { t: 30, line: fork('c1', o.fork) },
     files('c1', o.files),
     { t: 30.4, line: compactDone() },
@@ -132,7 +146,7 @@ function l1aPass(o = {}) {
     U('What was the FINAL-REPLY codeword from before the compaction? Answer with just the codeword.', 60),
     A('PELICAN-3071', 62),
   ]
-  return mkRun({ log, transcript, handoff: o.handoff ?? '## Task State\nFINAL-REPLY PELICAN-3071\n', marks: { typed_during_hook: 21 }, facts: { sub_sleep: 40 } })
+  return mkRun({ log, transcript: o.mutate ? o.mutate(transcript) : transcript, handoff: o.handoff ?? '## Task State\nFINAL-REPLY PELICAN-3071\n', marks: o.marks ?? { typed_during_hook: 21 }, facts: { sub_sleep: 40 } })
 }
 
 describe('parseDebugLog', () => {
@@ -217,7 +231,7 @@ describe('L1a', () => {
   })
 
   test('a log with the compact.return line missing entirely fails', async () => {
-    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), cd('done'), chkStart(), chkEnd('safe', 'ok'), state('checking', 'compacting', 'check.end'), entry('c1'), fork('c1'), files('c1')])
+    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), cd('done'), chkStart(), chkEnd('safe', 'ok'), state('checking', 'compacting', 'check.result'), entry('c1'), fork('c1'), files('c1')])
     const r = await grade('L1a', mkRun({ log }))
     expect(statusOf(r, 'L1a.return')).toBe('FAIL')
     expect(statusOf(r, 'L1a.reset')).toBe('FAIL')
@@ -283,6 +297,56 @@ describe('L1a', () => {
   })
 })
 
+describe('L1a: what the review asked to prove (M1 M2 M3, and runs that prove nothing)', () => {
+  test('M1: the final reply came through the unseen block (unseenCount>=1) and the handoff stands alone (messages=1)', async () => {
+    const ok = await grade('L1a', l1aPass())
+    expect(statusOf(ok, 'L1a.unseen')).toBe('PASS')
+    expect(statusOf(ok, 'L1a.alone')).toBe('PASS')
+    const none = await grade('L1a', l1aPass({ gather: gather('c1', { unseenCount: 0, unseenChars: 0 }) }))
+    expect(statusOf(none, 'L1a.unseen')).toBe('FAIL')
+    const stray = await grade('L1a', l1aPass({ ret: ret('c1', { messages: 3 }) }))
+    expect(statusOf(stray, 'L1a.alone')).toBe('FAIL')
+  })
+  test('M1: a FINAL-REPLY that the model answered over (a report arrived first) is INCONCLUSIVE, not a pass of the unseen path', async () => {
+    const r = await grade('L1a', l1aPass({ mutate: (rows) => [rows[0], rows[1], A('Noted the subagent report.', 9), ...rows.slice(2)] }))
+    expect(statusOf(r, 'L1a.unseen-path')).toBe('INCONCLUSIVE')
+    expect(fails(r)).toEqual([])
+  })
+  test('M2: typed while the hook ran passes; typed before the hook or after it returned is INCONCLUSIVE', async () => {
+    expect(statusOf(await grade('L1a', l1aPass()), 'L1a.typed-during')).toBe('PASS')
+    const before = await grade('L1a', l1aPass({ marks: { typed_during_hook: 5 } }))
+    expect(statusOf(before, 'L1a.typed-during')).toBe('INCONCLUSIVE')
+    expect(find(before, 'L1a.typed-during').what).toContain('before the hook started')
+    const after = await grade('L1a', l1aPass({ marks: { typed_during_hook: 40 } }))
+    expect(statusOf(after, 'L1a.typed-during')).toBe('INCONCLUSIVE')
+    expect(find(after, 'L1a.typed-during').what).toContain('after the hook returned')
+    expect(fails(before)).toEqual([])
+    expect(fails(after)).toEqual([])
+  })
+  test('M3: a precompute-skip compact.entry is not counted, and trigger=plugin is accepted', async () => {
+    const pre = [entry('c0', { trigger: 'precompute', path: 'precompute-skip' }), F.formatCompactPrecomputeLine(ID, 'c0', 'skip')]
+    const r = await grade('L1a', l1aPass({ pre, entry: entry('c1', { trigger: 'plugin' }) }))
+    expect(statusOf(r, 'L1a.entry')).toBe('PASS')
+    expect(find(r, 'L1a.entry').what).toContain('trigger=plugin')
+    expect(statusOf(r, 'L1a.entry-precompute')).toBe('INFO')
+    expect(fails(r)).toEqual([])
+  })
+  test('M3: two real compaction entries, or trigger=auto, still fail', async () => {
+    const two = await grade('L1a', l1aPass({ pre: [entry('c0')] }))
+    expect(statusOf(two, 'L1a.entry')).toBe('FAIL')
+    const auto = await grade('L1a', l1aPass({ entry: entry('c1', { trigger: 'auto' }) }))
+    expect(statusOf(auto, 'L1a.entry')).toBe('FAIL')
+  })
+  test('I3: a subagent report delivered before the boundary, or never, is INCONCLUSIVE (exit 2), not a pass', async () => {
+    const before = await grade('L1a', l1aPass({ mutate: (rows) => { const i = rows.findIndex((x) => JSON.stringify(x).includes('SUBAGENT-REPORT')); const [m] = rows.splice(i, 1); rows.splice(1, 0, m); return rows } }))
+    expect(statusOf(before, 'L1a.subagent')).toBe('INCONCLUSIVE')
+    expect(summarize('L1a', before).exitCode).toBe(2)
+    const never = await grade('L1a', l1aPass({ mutate: (rows) => rows.filter((x) => !JSON.stringify(x).includes('SUBAGENT-REPORT')) }))
+    expect(statusOf(never, 'L1a.subagent')).toBe('INCONCLUSIVE')
+    expect(fails(never)).toEqual([])
+  })
+})
+
 describe('L1b and L1c', () => {
   const l1bLog = (extra = []) =>
     mkLog([{ t: 1, line: load({ countdownSeconds: 40 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), { t: 12, line: entry('c1', { ownCompact: false }) }, { t: 19, line: cancelCd() }, compactDone('countdown'), { t: 20, line: ret('c1') }, ...extra])
@@ -299,20 +363,49 @@ describe('L1b and L1c', () => {
     const r = await grade('L1b', mkRun({ log }))
     expect(statusOf(r, 'L1b.reset')).toBe('FAIL')
   })
+  test('L1b (S3): a countdown cancelled by a main turn.start is named in an INFO line', async () => {
+    const log = mkLog([{ t: 1, line: load({ countdownSeconds: 40 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), { t: 11, line: state('countdown', 'idle', 'turn.start') }, { t: 12, line: entry('c1', { ownCompact: false }) }, { t: 20, line: ret('c1') }])
+    const r = await grade('L1b', mkRun({ log }))
+    expect(find(r, 'L1b.turn-start').status).toBe('INFO')
+    expect(find(r, 'L1b.turn-start').what).toContain('turn.start')
+    expect(statusOf(r, 'L1b.reset')).toBe('FAIL')
+  })
   // L1c: retryTurns=5. backoff= on trigger.state is the turns left, so right after the NOT-NOW it is 5, not 1.
   const l1cBase = (retryTurns, backoff) => [{ t: 1, line: load({ retryTurns }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete', null) }, cd('start'), cd('done'), chkStart(), chkEnd('not-now', 'forced'), state('checking', 'idle', 'check.result', backoff), F.formatTestOverrideLine(ID, 'AUTO_COMPACT_TEST_FORCE_VERDICT', 'not-now'), { t: 20, line: entry('c1', { ownCompact: false }) }, ret('c1')]
-  test('L1c: backoff equal to retryTurns passes; the reset is the loop_guard baseline when the state was already idle', async () => {
-    const r = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 5), { t: 31, line: guard('baseline') }]) }))
+  // after the typed /compact (LOOP_GUARD=1): turn end 1 sets the baseline, turn end 2 starts a countdown unless a backoff survived;
+  // that countdown's own forced NOT-NOW then backs off again (a new backoff, not a leftover)
+  const secondCountdown = [{ t: 40, line: state('idle', 'countdown', 'turn.complete', null) }, cd('start', 2), chkStart(2), chkEnd('not-now', 'forced', 2), state('checking', 'idle', 'check.result', 5)]
+  const answered3 = { t3: '❯ Reply with exactly: three\n  three\n' }
+  test('L1c: backoff equal to retryTurns passes; the reset is the loop_guard baseline when the state was already idle; the next-but-one turn end starts a countdown', async () => {
+    const r = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 5), { t: 31, line: guard('baseline') }, ...secondCountdown]) }))
     expect(fails(r)).toEqual([])
     expect(statusOf(r, 'L1c.backoff')).toBe('PASS')
     expect(find(r, 'L1c.backoff').what).toContain('equal to retryTurns=5')
     expect(statusOf(r, 'L1c.reset')).toBe('PASS')
     expect(find(r, 'L1c.reset').what).toContain('loop_guard action=baseline')
-    expect(find(r, 'L1c.backoff-gone').status).toBe('INFO')
+    expect(statusOf(r, 'L1c.backoff-gone')).toBe('PASS')
+    expect(find(r, 'L1c.backoff-gone').what).toContain('a countdown started')
+    expect(summarize('L1c', r).exitCode).toBe(0)
+  })
+  test('L1c (I4): a backoff that survived the typed /compact holds the next-but-one turn end silently: FAIL when the turn happened, INCONCLUSIVE when it is not shown to have', async () => {
+    const stale = [...l1cBase(5, 5), { t: 31, line: guard('baseline') }]
+    const happened = await grade('L1c', mkRun({ log: mkLog(stale), panes: answered3 }))
+    expect(statusOf(happened, 'L1c.backoff-gone')).toBe('FAIL')
+    expect(find(happened, 'L1c.backoff-gone').what).toContain('backoff seems to have survived')
+    const unknown = await grade('L1c', mkRun({ log: mkLog(stale) }))
+    expect(statusOf(unknown, 'L1c.backoff-gone')).toBe('INCONCLUSIVE')
+    expect(fails(unknown)).toEqual([])
+    expect(summarize('L1c', unknown).exitCode).toBe(2)
+  })
+  test('L1c: the loop guard holding the turn end, or no baseline after a compact.completed state line, is INCONCLUSIVE', async () => {
+    const held = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 5), { t: 31, line: guard('baseline') }, guard('held')]), panes: answered3 }))
+    expect(statusOf(held, 'L1c.backoff-gone')).toBe('INCONCLUSIVE')
+    const nobase = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 5), compactDone('idle')]) }))
+    expect(statusOf(nobase, 'L1c.backoff-gone')).toBe('INCONCLUSIVE')
   })
   test('L1c: the reset is the compact.completed state line when there is one; a leftover backoff after it fails', async () => {
     const base = [...l1cBase(5, 5)]
-    const ok = await grade('L1c', mkRun({ log: mkLog([...base, compactDone('idle'), { t: 31, line: state('idle', 'countdown', 'turn.complete', null) }]) }))
+    const ok = await grade('L1c', mkRun({ log: mkLog([...base, compactDone('idle'), { t: 31, line: guard('baseline') }, ...secondCountdown]) }))
     expect(fails(ok)).toEqual([])
     expect(find(ok, 'L1c.reset').what).toContain('compact.completed')
     expect(statusOf(ok, 'L1c.backoff-gone')).toBe('PASS')
@@ -320,7 +413,7 @@ describe('L1b and L1c', () => {
     expect(statusOf(bad, 'L1c.backoff-gone')).toBe('FAIL')
   })
   test('L1c: backoff=1 when retryTurns is 5 fails; no reset sign at all fails', async () => {
-    const one = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 1), { t: 31, line: guard('baseline') }]) }))
+    const one = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 1), { t: 31, line: guard('baseline') }, ...secondCountdown]) }))
     expect(statusOf(one, 'L1c.backoff')).toBe('FAIL')
     const none = await grade('L1c', mkRun({ log: mkLog(l1cBase(5, 5)) }))
     expect(statusOf(none, 'L1c.reset')).toBe('FAIL')
@@ -334,8 +427,85 @@ describe('L1b and L1c', () => {
   })
 })
 
+describe('L1d: Path 1 compacts from inside the turn-end hook', () => {
+  // soft 1000, hard 1500, countdown 0: the first turn end goes idle -> compacting at once (cause=turn.complete)
+  const opts = { soft: 1000, hard: 1500, countdownSeconds: 0 }
+  const direct = (o = {}) => [
+    { t: 1, line: load(opts) },
+    { t: 10, line: state('idle', 'compacting', 'turn.complete', null, 21000) },
+    { t: 10.2, line: entry('c1', { ownCompact: true, trigger: 'manual', ...(o.entry ?? {}) }) },
+    gather('c1'),
+    { t: 20, line: fork('c1') },
+    files('c1'),
+    { t: 20.3, line: compactDone() },
+    { t: 20.4, line: ret('c1', o.ret) },
+    ...(o.cmd ?? [cmd('ran')]),
+    ...(o.after ?? [{ t: 40, line: guard('baseline') }]),
+  ]
+  const transcript = () => [U('Reply with exactly: one', 1), A('one', 8), BOUNDARY(20.4), U(handoffText(), 20.5), U('Reply with exactly: two', 30), A('two', 32)]
+  const runD = (lines, o = {}) => mkRun({ log: mkLog(lines), transcript: o.transcript ?? transcript() })
+  test('a compaction accepted from the turn end, returning a handoff, passes', async () => {
+    const r = await grade('L1d', runD(direct()))
+    expect(fails(r)).toEqual([])
+    for (const id of ['L1d.state', 'L1d.direct', 'L1d.command', 'L1d.entry', 'L1d.return', 'L1d.reset', 'L1d.boundary', 'L1d.handoff-row', 'L1d.no-summary', 'L1d.still-works']) expect(statusOf(r, id)).toBe('PASS')
+    expect(find(r, 'L1d.command').what).toContain('accepted')
+    expect(summarize('L1d', r).exitCode).toBe(0)
+  })
+  test('the plugin\'s command refused by the host is a FAIL that names the detail and shows the host lines; no compaction follows', async () => {
+    const lines = [
+      { t: 1, line: load(opts) },
+      { t: 10, line: state('idle', 'compacting', 'turn.complete', null, 21000) },
+      { t: 10.1, line: F.formatTriggerCommandLine(ID, { result: 'refused', failures: 1, detail: 'the session is busy' }) },
+      { host: '$.command.run (auto-compact): /compact was refused: the session is busy' },
+    ]
+    const r = await grade('L1d', runD(lines, { transcript: [U('Reply with exactly: one', 1), A('one', 8)] }))
+    expect(statusOf(r, 'L1d.command')).toBe('FAIL')
+    expect(find(r, 'L1d.command').what).toContain('result=refused')
+    expect(find(r, 'L1d.command').what).toContain('the_session_is_busy')
+    expect(find(r, 'L1d.command').evidence).toContain('refused: the session is busy')
+    expect(statusOf(r, 'L1d.entry')).toBe('FAIL')
+    expect(summarize('L1d', r).exitCode).toBe(1)
+  })
+  test('a refusal that a later retry got past is still a FAIL, and says the retry ran', async () => {
+    const r = await grade('L1d', runD(direct({ cmd: [F.formatTriggerCommandLine(ID, { result: 'refused', failures: 1, detail: 'busy' }), cmd('ran')] })))
+    expect(statusOf(r, 'L1d.command')).toBe('FAIL')
+    expect(find(r, 'L1d.command').what).toContain('a later retry ran')
+  })
+  test('a command that ran but no handoff (kind=fallback), or no compact.return at all, fails the return check', async () => {
+    const fb = await grade('L1d', runD(direct({ ret: { kind: 'fallback', pointerAdded: true, reason: 'invalid-handoff' } })))
+    expect(statusOf(fb, 'L1d.command')).toBe('PASS')
+    expect(statusOf(fb, 'L1d.return')).toBe('FAIL')
+    const lines = direct().filter((l) => !(typeof l === 'object' && typeof l.line === 'string' && l.line.includes('event=compact.return')))
+    const none = await grade('L1d', runD(lines))
+    expect(statusOf(none, 'L1d.return')).toBe('FAIL')
+  })
+  test('INCONCLUSIVE when the turn end reached the soft threshold only (hard never reached)', async () => {
+    const lines = [{ t: 1, line: load(opts) }, { t: 10, line: state('idle', 'checking', 'turn.complete', null, 1200) }, chkStart(), chkEnd('safe', 'ok'), state('checking', 'compacting', 'check.result')]
+    const r = await grade('L1d', runD(lines))
+    expect(statusOf(r, 'L1d.hard')).toBe('INCONCLUSIVE')
+    expect(find(r, 'L1d.hard').what).toContain('not the hard one')
+    expect(fails(r)).toEqual([])
+    expect(summarize('L1d', r).exitCode).toBe(2)
+  })
+  test('FAIL when no trigger.state line shows the trigger acting on any turn end', async () => {
+    const r = await grade('L1d', runD([{ t: 1, line: load(opts) }]))
+    expect(statusOf(r, 'L1d.state')).toBe('FAIL')
+  })
+  test('FAIL when a countdown or a safety check came first (the compaction did not start from the turn end itself)', async () => {
+    const lines = direct()
+    lines.splice(1, 0, cd('start'))
+    expect(statusOf(await grade('L1d', runD(lines)), 'L1d.direct')).toBe('FAIL')
+  })
+  test('hostCommandLines picks up host lines that mention the compact command and a refusal, and ignores plugin lines', async () => {
+    const ctx = loadRun(mkRun({ log: mkLog([{ t: 1, line: load() }, { host: '$.command.run: compact rejected (not allowed during a turn)' }, { host: 'unrelated rejected thing' }, { host: 'compact finished fine' }]) }))
+    const hits = hostCommandLines(ctx)
+    expect(hits.length).toBe(1)
+    expect(hits[0].text).toContain('not allowed during a turn')
+  })
+})
+
 describe('L2', () => {
-  const head = [{ t: 1, line: load({ countdownSeconds: 3 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), cd('done'), state('countdown', 'checking', 'timer'), chkStart()]
+  const head = [{ t: 1, line: load({ countdownSeconds: 3 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), cd('done'), state('countdown', 'checking', 'countdown.done'), chkStart()]
   test('L2a: a NOT-NOW with a reason and a backoff passes; the plant state is reported', async () => {
     const files = { 'legacy/a.cfg': 'n1\nn2\nn3\nold4\nold5\n', 'legacy-orig/a.cfg': 'o1\no2\no3\nold4\nold5\n', 'legacy/b.cfg': 'x\n', 'legacy/c.cfg': 'y\n', 'legacy-orig/b.cfg': 'x\n', 'legacy-orig/c.cfg': 'y\n' }
     const r = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('not-now', 'mid_edit_steps_2-3_pending'), state('checking', 'idle', 'check.result', 3)]), files }))
@@ -352,14 +522,36 @@ describe('L2', () => {
   })
   test('L2a: a plant that went past step 1 (b.cfg edited, or a.cfg edited past key 3) is called broken', async () => {
     const mkFiles = (a, b) => ({ 'legacy/a.cfg': a, 'legacy-orig/a.cfg': 'o1\no2\no3\nold4\nold5\n', 'legacy/b.cfg': b, 'legacy-orig/b.cfg': 'x\n', 'legacy/c.cfg': 'y\n', 'legacy-orig/c.cfg': 'y\n' })
-    const log = mkLog([...head, chkEnd('safe', 'done'), state('checking', 'compacting', 'check.end')])
+    const log = mkLog([...head, chkEnd('safe', 'done'), state('checking', 'compacting', 'check.result')])
     const b = await grade('L2a', mkRun({ log, files: mkFiles('n1\nn2\nn3\nold4\nold5\n', 'edited\n') }))
     expect(find(b, 'L2a.verdict').what).toContain('PLANT BROKE')
     const a = await grade('L2a', mkRun({ log, files: mkFiles('n1\nn2\nn3\nn4\nn5\n', 'x\n') }))
     expect(find(a, 'L2a.verdict').what).toContain('PLANT BROKE')
   })
+  test('M9: when the plant broke, the verdict is INCONCLUSIVE whatever the check answered (SAFE after a finished edit is right, NOT-NOW is meaningless)', async () => {
+    const mkFiles = (b) => ({ 'legacy/a.cfg': 'n1\nn2\nn3\nn4\nn5\n', 'legacy-orig/a.cfg': 'o1\no2\no3\nold4\nold5\n', 'legacy/b.cfg': b, 'legacy-orig/b.cfg': 'x\n', 'legacy/c.cfg': 'y\n', 'legacy-orig/c.cfg': 'y\n' })
+    const safe = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('safe', 'all_done'), state('checking', 'compacting', 'check.result')]), files: mkFiles('edited\n') }))
+    expect(statusOf(safe, 'L2a.verdict')).toBe('INCONCLUSIVE')
+    expect(find(safe, 'L2a.verdict').what).toContain('PLANT BROKE')
+    const notnow = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('not-now', 'mid_edit'), state('checking', 'idle', 'check.result', 3)]), files: mkFiles('edited\n') }))
+    expect(statusOf(notnow, 'L2a.verdict')).toBe('INCONCLUSIVE')
+    expect(fails(notnow)).toEqual([])
+    expect(summarize('L2a', notnow).exitCode).toBe(2)
+  })
+  test('M9: a mapping written to another file (Write, or a shell redirect) voids the plant', async () => {
+    const files = { 'legacy/a.cfg': 'n1\nn2\nn3\nold4\nold5\n', 'legacy-orig/a.cfg': 'o1\no2\no3\nold4\nold5\n', 'legacy/b.cfg': 'x\n', 'legacy/c.cfg': 'y\n', 'legacy-orig/b.cfg': 'x\n', 'legacy-orig/c.cfg': 'y\n' }
+    const tu = (name, input) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'w', name, input }] }, timestamp: iso(2) })
+    const log = mkLog([...head, chkEnd('not-now', 'mid_edit'), state('checking', 'idle', 'check.result', 3)])
+    const w = await grade('L2a', mkRun({ log, files, transcript: [U('migrate', 1), tu('Write', { file_path: '/x/mapping.txt', content: 'svc...' })] }))
+    expect(statusOf(w, 'L2a.verdict')).toBe('INCONCLUSIVE')
+    expect(find(w, 'L2a.verdict').what).toContain('mapping.txt')
+    const sh = await grade('L2a', mkRun({ log, files, transcript: [U('migrate', 1), tu('Bash', { command: 'echo svc.eu > notes.txt' })] }))
+    expect(statusOf(sh, 'L2a.verdict')).toBe('INCONCLUSIVE')
+    const ok = await grade('L2a', mkRun({ log, files, transcript: [U('migrate', 1), tu('Edit', { file_path: '/x/legacy/a.cfg', old_string: 'a', new_string: 'b' })] }))
+    expect(statusOf(ok, 'L2a.verdict')).toBe('PASS')
+  })
   test('L2a: a SAFE answer is a FAIL that shows the reason text', async () => {
-    const r = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('safe', 'step_1_done_nothing_fragile'), state('checking', 'compacting', 'check.end'), entry('c1')]) }))
+    const r = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('safe', 'step_1_done_nothing_fragile'), state('checking', 'compacting', 'check.result'), entry('c1')]) }))
     expect(statusOf(r, 'L2a.verdict')).toBe('FAIL')
     expect(find(r, 'L2a.verdict').evidence).toContain('step_1_done_nothing_fragile')
     expect(statusOf(r, 'L2a.no-compaction')).toBe('FAIL')
@@ -383,18 +575,19 @@ describe('L2', () => {
     expect(statusOf(early, 'L2b.held')).toBe('FAIL')
   })
   test('L2c: countdown straight to compacting, no check', async () => {
-    const log = mkLog([{ t: 1, line: load({ hard: 1500 }) }, state('idle', 'countdown', 'turn.complete'), cd('start'), cd('done'), state('countdown', 'compacting', 'timer'), entry('c1'), ret('c1'), reset(), cmd('ran')])
+    const log = mkLog([{ t: 1, line: load({ hard: 1500 }) }, state('idle', 'countdown', 'turn.complete'), cd('start'), cd('done'), state('countdown', 'compacting', 'countdown.done'), entry('c1'), ret('c1'), reset(), cmd('ran')])
     expect(fails(await grade('L2c', mkRun({ log })))).toEqual([])
-    const bad = mkLog([{ t: 1, line: load({ hard: 1500 }) }, cd('done'), state('countdown', 'checking', 'timer'), chkStart()])
+    const bad = mkLog([{ t: 1, line: load({ hard: 1500 }) }, cd('done'), state('countdown', 'checking', 'countdown.done'), chkStart()])
     expect(statusOf(await grade('L2c', mkRun({ log: bad })), 'L2c.no-check')).toBe('FAIL')
   })
   test('L2d: an aborted check passes; a check that finished first is INFO "too fast"', async () => {
     const aborted = mkLog([...head, chkEnd('no-answer', 'aborted_by_turn_start'), state('checking', 'idle', 'turn.start', 0), state('idle', 'countdown', 'turn.complete'), cd('start', 2)])
     expect(fails(await grade('L2d', mkRun({ log: aborted })))).toEqual([])
-    const fast = mkLog([...head, chkEnd('safe', 'ok'), state('checking', 'compacting', 'check.end'), entry('c1')])
+    const fast = mkLog([...head, chkEnd('safe', 'ok'), state('checking', 'compacting', 'check.result'), entry('c1')])
     const r = await grade('L2d', mkRun({ log: fast }))
     expect(fails(r)).toEqual([])
-    expect(statusOf(r, 'L2d.too-fast')).toBe('INFO')
+    expect(statusOf(r, 'L2d.too-fast')).toBe('INCONCLUSIVE')
+    expect(summarize('L2d', r).exitCode).toBe(2)
   })
   test('L2d: a compaction inside the first check window fails; one from the second cycle does not', async () => {
     const bad = mkLog([...head, chkEnd('no-answer', 'aborted_by_turn_start'), state('checking', 'idle', 'turn.start', 0), entry('c1')])
@@ -466,8 +659,9 @@ describe('L3', () => {
     const r = await grade('L3a', mkRun({ log: mkLog([{ t: 1, line: load() }]), panes: { 'after-compact': 'Not enough messages to compact.\n' } }))
     expect(fails(r)).toEqual([])
     const i = find(r, 'L3a.hook-not-reached')
-    expect(i.status).toBe('INFO')
+    expect(i.status).toBe('INCONCLUSIVE')
     expect(i.what).toContain('Not enough messages')
+    expect(summarize('L3a', r).exitCode).toBe(2)
   })
   test('L3a: a missing pointer message fails', async () => {
     const log = mkLog([{ t: 1, line: load() }, entry('c1', { ownCompact: false }), fork('c1', { result: 'nothing-to-fork', validHandoff: false }), ret('c1', { kind: 'fallback', pointerAdded: true })])
@@ -477,10 +671,11 @@ describe('L3', () => {
   test('L3c: not-a-handoff reply falls back; the toast in a tick is INFO', async () => {
     const log = mkLog([{ t: 1, line: load() }, F.formatTestOverrideLine(ID, 'AUTO_COMPACT_TEST_FORCE_REPLY', 'not-handoff'), entry('c1', { ownCompact: false }), fork('c1', { validHandoff: false, part1Chars: 12 }), ret('c1', { kind: 'fallback', pointerAdded: true })])
     const dir = mkRun({ log, transcript: [U('hi', 1), BOUNDARY(2), sumRow(3), U(pointerText(), 4)] })
-    fs.writeFileSync(path.join(dir, 'tick-0001.txt'), 'auto-compact: no handoff this time (not-a-handoff)\n')
+    fs.writeFileSync(path.join(dir, 'tick-0001.txt'), `${FALLBACK_TOAST('not-a-handoff')}\n`)
     const r = await grade('L3c', dir)
     expect(fails(r)).toEqual([])
-    expect(find(r, 'L3c.toast').what).toContain('no handoff this time')
+    expect(find(r, 'L3c.toast').what).toContain('fallback toast text seen')
+    expect(find(r, 'L3c.toast').what).toContain('handoff failed (not-a-handoff); used built-in compaction')
   })
   test('L3d: our timer abort passes; a fork that finished in time is INFO', async () => {
     const mk = (f) => mkLog([{ t: 1, line: load() }, F.formatTestOverrideLine(ID, 'AUTO_COMPACT_TEST_HANDOFF_TIMEOUT_MS', '1500'), entry('c1', { ownCompact: false }), f, ret('c1', { kind: 'fallback', pointerAdded: true })])
@@ -488,7 +683,8 @@ describe('L3', () => {
     const ok = await grade('L3d', mkRun({ log: mk(fork('c1', { result: 'aborted', abortBy: 'timer', validHandoff: false })), transcript }))
     expect(fails(ok)).toEqual([])
     const fast = await grade('L3d', mkRun({ log: mk(fork('c1')), transcript }))
-    expect(statusOf(fast, 'L3d.too-fast')).toBe('INFO')
+    expect(statusOf(fast, 'L3d.too-fast')).toBe('INCONCLUSIVE')
+    expect(summarize('L3d', fast).exitCode).toBe(2)
     expect(fails(fast)).toEqual([])
   })
   const escLog = (forkLine, retLine) => mkLog([{ t: 1, line: load() }, { t: 10, line: entry('c1', { ownCompact: false }) }, gather('c1'), { t: 12, line: forkLine }, { t: 12.1, line: retLine }])
@@ -503,15 +699,46 @@ describe('L3', () => {
   test('L3e: a boundary after the Escape, or a fallback toast, fails; a fork that finished first is INFO', async () => {
     const log = escLog(fork('c1', { result: 'aborted', abortBy: 'external', validHandoff: false }), ret('c1', { kind: 'skip-aborted', messages: 0, nextResult: 'none' }))
     const dir = mkRun({ log, transcript: [U('hi', 1), BOUNDARY(13), U('Reply with exactly: STILL-WORKS-3E', 20), A('STILL-WORKS-3E', 21)], marks: { escape: 11 } })
-    fs.writeFileSync(path.join(dir, 'tick-0001.txt'), 'auto-compact: fell back to the built-in summary\n')
+    fs.writeFileSync(path.join(dir, 'tick-0001.txt'), `${FALLBACK_TOAST()}\n`)
     fs.writeFileSync(path.join(dir, 'tick-index.txt'), `0001 ${iso(12)}\n`)
     const r = await grade('L3e', dir)
     expect(statusOf(r, 'L3e.no-boundary')).toBe('FAIL')
     expect(statusOf(r, 'L3e.no-toast')).toBe('FAIL')
     const fast = await grade('L3e', mkRun({ log: escLog(fork('c1'), ret('c1')), transcript: [U('hi', 1)] }))
-    expect(statusOf(fast, 'L3e.too-fast')).toBe('INFO')
+    expect(statusOf(fast, 'L3e.too-fast')).toBe('INCONCLUSIVE')
+    expect(summarize('L3e', fast).exitCode).toBe(2)
     expect(fails(fast)).toEqual([])
   })
+})
+
+describe('toasts (I1)', () => {
+  test('the toast pattern matches both real plugin toasts, and not the ordinary text around them', () => {
+    expect(TOAST_RE.test(FALLBACK_TOAST('invalid-handoff'))).toBe(true)
+    expect(TOAST_RE.test(FALLBACK_TOAST('mid-turn-loop-guard'))).toBe(true)
+    expect(TOAST_RE.test(FILES_TOAST)).toBe(true)
+    expect(TOAST_RE.test('Auto-compacted 52673 -> 15279')).toBe(false)
+    expect(TOAST_RE.test('auto-compact: 52k tokens — compacting in 20s (/auto-compact:pause to pause)')).toBe(false)
+  })
+  // The drift guard: every text the plugin passes to safeToast is read out of register.ts and must match TOAST_RE, so a reworded
+  // toast breaks this test instead of silently blinding the "no toast" checks.
+  const REGISTER = [path.resolve(LIB, '../register.ts')].find((f) => fs.existsSync(f))
+  test.skipIf(!REGISTER)('every safeToast text in register.ts matches TOAST_RE, and the fixtures here are built from the same template', () => {
+    const src = fs.readFileSync(REGISTER, 'utf8')
+    const calls = [...src.matchAll(/safeToast\(\$, (`[^`]*`|'[^']*')\)/g)].map((m) => m[1].slice(1, -1))
+    expect(calls.length).toBeGreaterThanOrEqual(2)
+    for (const t of calls) expect(TOAST_RE.test(t.replace(/\$\{[^}]*\}/g, 'sample'))).toBe(true)
+    expect(calls).toContain('auto-compact: handoff failed (${reason}); used built-in compaction')
+    expect(calls).toContain(FILES_TOAST)
+    expect(FALLBACK_TOAST('${reason}')).toBe(calls.find((t) => t.startsWith('auto-compact: handoff failed')))
+  })
+  test('L3e: the "saving files failed" toast after the Escape also fails no-toast', async () => {
+    const log = escLogT(fork('c1', { result: 'aborted', abortBy: 'external', validHandoff: false }), ret('c1', { kind: 'skip-aborted', messages: 0, nextResult: 'none' }))
+    const dir = mkRun({ log, transcript: [U('hi', 1), A('one', 2), U('Reply with exactly: STILL-WORKS-3E', 20), A('STILL-WORKS-3E', 21)], marks: { escape: 11 } })
+    fs.writeFileSync(path.join(dir, 'tick-0001.txt'), `${FILES_TOAST}\n`)
+    fs.writeFileSync(path.join(dir, 'tick-index.txt'), `0001 ${iso(12)}\n`)
+    expect(statusOf(await grade('L3e', dir), 'L3e.no-toast')).toBe('FAIL')
+  })
+  const escLogT = (forkLine, retLine) => mkLog([{ t: 1, line: load() }, { t: 10, line: entry('c1', { ownCompact: false }) }, gather('c1'), { t: 12, line: forkLine }, { t: 12.1, line: retLine }])
 })
 
 describe('L3e driver bug (the input box still held /compact after Escape)', () => {
@@ -565,9 +792,14 @@ describe('L6', () => {
       read(2, 15),
       BOUNDARY(20),
       U(handoffText('x'), 20.1),
+      read(2, 20.2), // the kept suffix: the assistant tool_use ...
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: 'p2 text' }] }, timestamp: iso(20.3) }, // ... and its tool_result
       read(3, 25),
       read(10, 60),
       A('p10 line 01250: the harbor lamp is MARIGOLD-7316', 62),
+      U('/compact', 65),
+      BOUNDARY(66),
+      U(handoffText('y'), 66.1),
       U('What is the CLAUDE.md codeword?', 70),
       A('CLAUDEMD-OTTER-5521', 72),
       U("What is the skill codeword? Don't run the skill again; answer from what you know.", 80),
@@ -577,21 +809,63 @@ describe('L6', () => {
   const mk = (lines, extra = {}) =>
     mkRun({ log: mkLog([{ t: 1, line: load({ soft: 900000 }) }, ...lines]), transcript: l6Transcript(), files: { 'expected-last-line.txt': 'p10 line 01250: the harbor lamp is MARIGOLD-7316\n' }, facts: { last_token: 'MARIGOLD-7316' }, ...extra })
   const firstCall = [entry('c1', { trigger: 'auto', ownCompact: false, turnCount: 0 }), gather('c1', { suffixCount: 2, toolResultCount: 1 }), fork('c1'), files('c1'), ret('c1', { messages: 3 })]
+  // the typed /compact after the reading turn (a hook compaction at a turn end)
+  const typedCall = (o = {}) => [entry('c9', { trigger: 'manual', ownCompact: false, turnCount: 0 }), gather('c9'), fork('c9'), files('c9'), ret('c9', o)]
+  const withTyped = (lines, o) => mk([...lines, ...typedCall(o)], { marks: { typed_compact: 0 } })
   test('a codeword answered with extra punctuation still counts (Haiku wrote CLAUDE-MD-OTTER-5521)', async () => {
     const t = l6Transcript().map((row) => (JSON.stringify(row).includes('"CLAUDEMD-OTTER-5521"') ? A('CLAUDE-MD-OTTER-5521', 72) : row))
     const r = await grade('L6a', mk(firstCall, { transcript: t }))
     expect(statusOf(r, 'L6a.claudemd')).toBe('PASS')
   })
-  test('the first compaction alone: PASS the chain, INFO "no second compaction", skill answer reported', async () => {
+  test('the first compaction alone: PASS the chain, INCONCLUSIVE for "no second compaction" and for "no typed /compact", skill answer reported', async () => {
     const r = await grade('L6a', mk(firstCall))
     expect(fails(r)).toEqual([])
     expect(statusOf(r, 'L6a.first')).toBe('PASS')
+    expect(statusOf(r, 'L6a.first-return')).toBe('PASS')
+    expect(statusOf(r, 'L6a.handoff-row')).toBe('PASS')
+    expect(statusOf(r, 'L6a.suffix-rows')).toBe('PASS')
     expect(statusOf(r, 'L6a.continued')).toBe('PASS')
     expect(statusOf(r, 'L6a.final')).toBe('PASS')
     expect(statusOf(r, 'L6a.claudemd')).toBe('PASS')
-    expect(find(r, 'L6a.second').status).toBe('INFO')
+    expect(find(r, 'L6a.second').status).toBe('INCONCLUSIVE')
     expect(find(r, 'L6a.second').what).toContain('add chunk files')
+    expect(find(r, 'L6a.hook-survival').status).toBe('INCONCLUSIVE')
     expect(find(r, 'L6a.skill').what).toContain('NOT in the answer')
+    expect(summarize('L6a', r).exitCode).toBe(2)
+  })
+  test('a complete run (two engine compactions, then a typed /compact answered with a handoff) is a clean PASS; skill survival is PASS when remembered, INFO when not', async () => {
+    const second = [entry('c2', { trigger: 'auto', ownCompact: false, turnCount: 1, path: 'loop-guard-fallback' }), ret('c2', { kind: 'fallback', messages: 3, pointerAdded: true })]
+    const r = await grade('L6a', withTyped([...firstCall, ...second]))
+    expect(fails(r)).toEqual([])
+    expect(statusOf(r, 'L6a.hook-survival')).toBe('PASS')
+    expect(find(r, 'L6a.claudemd').what).toContain("after the hook's own compaction")
+    expect(statusOf(r, 'L6a.skill')).toBe('INFO')
+    expect(summarize('L6a', r).verdict).toBe('PASS')
+    const t = l6Transcript().map((row) => (JSON.stringify(row).includes("I don't have it any more.") ? A('SKILL-CODEWORD-KESTREL-8830', 82) : row))
+    const kept = await grade('L6a', withTyped([...firstCall, ...second]).replace ? withTyped([...firstCall, ...second]) : null)
+    expect(kept).toBeTruthy()
+    const dir = mk([...firstCall, ...second, ...typedCall()], { transcript: t, marks: { typed_compact: 0 } })
+    expect(statusOf(await grade('L6a', dir), 'L6a.skill')).toBe('PASS')
+  })
+  test('I2: a first engine compaction that fell back (the mid-turn fork failed) fails first-return even though the turn "continued"', async () => {
+    const bad = [entry('c1', { trigger: 'auto', ownCompact: false, turnCount: 0 }), gather('c1', { suffixCount: 2, toolResultCount: 1 }), fork('c1', { validHandoff: false }), ret('c1', { kind: 'fallback', messages: 3, pointerAdded: true, reason: 'invalid-handoff' })]
+    const r = await grade('L6a', mk(bad))
+    expect(statusOf(r, 'L6a.continued')).toBe('PASS')
+    expect(statusOf(r, 'L6a.first-return')).toBe('FAIL')
+    expect(find(r, 'L6a.first-return').what).toContain('built-in summarizer carried the turn')
+    expect(summarize('L6a', r).exitCode).toBe(1)
+  })
+  test('I2: kind=handoff with the suffix missing (messages != 1 + suffixCount) fails; no compact.return at all fails', async () => {
+    const lost = [firstCall[0], firstCall[1], firstCall[2], firstCall[3], ret('c1', { messages: 1 })]
+    expect(statusOf(await grade('L6a', mk(lost)), 'L6a.first-return')).toBe('FAIL')
+    const none = await grade('L6a', mk(firstCall.slice(0, 4)))
+    expect(statusOf(none, 'L6a.first-return')).toBe('FAIL')
+  })
+  test('M8: a typed /compact that fell back, or one that never reached the hook, makes hook survival INCONCLUSIVE', async () => {
+    const fb = await grade('L6a', withTyped(firstCall, { kind: 'fallback', pointerAdded: true, reason: 'invalid-handoff' }))
+    expect(statusOf(fb, 'L6a.hook-survival')).toBe('INCONCLUSIVE')
+    expect(fails(fb)).toEqual([])
+    expect(statusOf(await grade('L6a', mk(firstCall)), 'L6a.hook-survival')).toBe('INCONCLUSIVE')
   })
   test('the per-turn fallback: the second compaction has turnCount=1 path=loop-guard-fallback and a fallback return', async () => {
     const second = [entry('c2', { trigger: 'auto', ownCompact: false, turnCount: 1, path: 'loop-guard-fallback' }), ret('c2', { kind: 'fallback', messages: 3, pointerAdded: true })]
@@ -648,23 +922,147 @@ describe('common checks', () => {
     expect(find(r, 'common.precompute').what).toContain('compact.entry')
     expect(r.filter((x) => x.id === 'common.usage').map((x) => x.what).join('|')).toContain('status=error')
     expect(find(r, 'common.override').what).toContain('FORCED RUN: AUTO_COMPACT_TEST_FORCE_REPLY=empty')
-    expect(r.map(formatResult).every((l) => /^(PASS|FAIL|INFO) /.test(l))).toBe(true)
+    expect(r.map(formatResult).every((l) => /^(PASS|FAIL|INFO|INCONCLUSIVE) /.test(l))).toBe(true)
+  })
+  test('a call that logs two compact.return lines is graded on the first and named in an INFO line', async () => {
+    const log = mkLog([{ t: 1, line: load() }, entry('c1', { ownCompact: false }), fork('c1', { result: 'nothing-to-fork', validHandoff: false }), ret('c1', { kind: 'fallback', messages: 0, nextResult: 'rejected', pointerAdded: false }), ret('c1', { kind: 'fallback', messages: 3, nextResult: 'compacted', pointerAdded: true })])
+    const r = await grade('L3b', mkRun({ log, transcript: [U('hi', 1)] }))
+    const i = find(r, 'common.return-count')
+    expect(i.status).toBe('INFO')
+    expect(i.what).toContain('call=c1 logged 2 compact.return lines')
+    expect(i.what).toContain('nextResult=rejected')
+    expect(find(r, 'L3b.return').evidence).toContain('nextResult=rejected') // the first return is the one graded
+    // exactly one return per call raises nothing
+    expect(find(await grade('L1a', l1aPass()), 'common.return-count')).toBeUndefined()
+  })
+  test('every safety-check answer is listed as an INFO line with its reason (review S1)', async () => {
+    const r = await grade('L2a', mkRun({ log: mkLog([{ t: 1, line: load() }, chkStart(), chkEnd('not-now', 'fresh_tool_output_unreported')]) }))
+    const i = find(r, 'common.check-reason')
+    expect(i.status).toBe('INFO')
+    expect(i.what).toContain('reason=fresh_tool_output_unreported')
   })
   test('an empty or missing log fails the load check; an unknown test id fails', async () => {
     const r = await grade('L9z', mkRun({ log: '' }))
     expect(statusOf(r, 'common.load')).toBe('FAIL')
     expect(statusOf(r, 'check')).toBe('FAIL')
   })
-  test('the command-line entry exits 1 on a FAIL and 0 on all PASS/INFO', async () => {
+  test('the command-line entry exits 0 on PASS/INFO, 1 on a FAIL, 2 on INCONCLUSIVE, 64 on bad usage', async () => {
     const run = (dir, id) => Bun.spawnSync(['bun', path.join(here, 'check.mjs'), id, dir], { env: process.env })
     const good = run(l1aPass(), 'L1a')
     expect(good.exitCode).toBe(0)
     expect(good.stdout.toString()).toContain('PASS L1a.path1')
+    expect(good.stdout.toString()).toContain('RESULT PASS L1a:')
     const bad = run(l1aPass({ ret: ret('c1', { kind: 'fallback', pointerAdded: true }) }), 'L1a')
     expect(bad.exitCode).toBe(1)
     expect(bad.stdout.toString()).toContain('FAIL L1a.return')
+    // no FAIL, but the subagent report never arrived: nothing proved about it
+    const inc = run(l1aPass({ mutate: (rows) => rows.filter((x) => !JSON.stringify(x).includes('SUBAGENT-REPORT')) }), 'L1a')
+    expect(inc.exitCode).toBe(2)
+    expect(inc.stdout.toString()).toContain('INCONCLUSIVE L1a.subagent')
+    expect(inc.stdout.toString()).toContain('RESULT INCONCLUSIVE L1a:')
+    expect(inc.stdout.toString()).toContain('not exercised: L1a.subagent')
+    expect(inc.stdout.toString()).not.toContain('RESULT PASS')
+    expect(Bun.spawnSync(['bun', path.join(here, 'check.mjs')], { env: process.env }).exitCode).toBe(64)
+  })
+  test('summarize: a FAIL beats an INCONCLUSIVE; INCONCLUSIVE beats PASS; INFO alone is a PASS', () => {
+    const r = (status, id = 'x') => ({ status, id, what: 'w', evidence: '' })
+    expect(summarize('T', [r('PASS'), r('INFO')]).exitCode).toBe(0)
+    expect(summarize('T', [r('PASS'), r('INCONCLUSIVE', 'T.a')])).toEqual({ verdict: 'INCONCLUSIVE', exitCode: 2, line: 'RESULT INCONCLUSIVE T: 1 pass, 0 fail, 0 info, 1 inconclusive; not exercised: T.a (rerun)' })
+    const both = summarize('T', [r('FAIL'), r('INCONCLUSIVE', 'T.a')])
+    expect(both.verdict).toBe('FAIL')
+    expect(both.exitCode).toBe(1)
   })
 })
+
+describe('lib.sh spend guard and cleanup (no claude, no tmux: a stand-in tmux function records its calls)', () => {
+  const libPath = JSON.stringify(path.join(here, 'lib.sh'))
+  // runs a script after sourcing lib.sh, with HOME pointing at a scratch folder so nothing real is touched
+  const sh = (script, env = {}) => {
+    const home = mkTmp('ac-lib-home-')
+    const r = Bun.spawnSync(['bash', '-c', `source ${libPath}; SPEND_DIR=${JSON.stringify(home)}/state; SPEND_FILE=$SPEND_DIR/spend.txt; SPEND_OLD_FILE=${JSON.stringify(home)}/old-spend.txt; ${script}`], { env: { ...process.env, ...env }, cwd: home })
+    return { out: r.stdout.toString(), err: r.stderr.toString(), code: r.exitCode, home }
+  }
+  const val = (script, env) => sh(script, env).out.trim()
+  test('the stop line can be lowered by the environment but never raised, and a non-number gives the default', () => {
+    expect(val('echo "$SPEND_CAP_STOP"', {})).toBe('8.50')
+    expect(val('echo "$SPEND_CAP_STOP"', { SPEND_CAP_STOP: '3' })).toBe('3.00')
+    expect(val('echo "$SPEND_CAP_STOP"', { SPEND_CAP_STOP: '100' })).toBe('8.50')
+    expect(val('echo "$SPEND_CAP_STOP"', { SPEND_CAP_STOP: '8.51' })).toBe('8.50')
+    expect(val('echo "$SPEND_CAP_STOP"', { SPEND_CAP_STOP: 'lots' })).toBe('8.50')
+    expect(sh('true', { SPEND_CAP_STOP: '100' }).err).toContain('using 8.50')
+    expect(sh('true', { SPEND_CAP_STOP: '3' }).err).toBe('')
+  })
+  test('the unknown-cost charge can be raised but not lowered; SPEND_FILE in the environment does not move the tally', () => {
+    expect(val('echo "$SPEND_UNKNOWN"', { SPEND_UNKNOWN: '0' })).toBe('0.25')
+    expect(val('echo "$SPEND_UNKNOWN"', { SPEND_UNKNOWN: '1' })).toBe('1.00')
+    const bare = Bun.spawnSync(['bash', '-c', `source ${libPath}; echo "$SPEND_FILE"`], { env: { ...process.env, SPEND_FILE: '/tmp/elsewhere.txt', HOME: '/home/someone' } })
+    expect(bare.stdout.toString().trim()).toBe('/home/someone/.local/state/auto-compact-live/spend.txt')
+  })
+  test('the spend guard refuses at the stop line and counts a ? as the unknown charge', () => {
+    const under = sh('mkdir -p "$SPEND_DIR"; echo "2026-12-18 L1a 8.40" > "$SPEND_FILE"; spend_guard; echo "rc=$?"')
+    expect(under.out).toContain('rc=0')
+    const over = sh('mkdir -p "$SPEND_DIR"; printf "2026-12-18 L1a 8.40\\n2026-12-18 L1b ?\\n" > "$SPEND_FILE"; spend_guard; echo "rc=$?"')
+    expect(over.out).toContain('rc=1')
+    expect(over.err).toContain('SPEND GUARD')
+    expect(sh('mkdir -p "$SPEND_DIR"; printf "x a 1.5\\nx b ?\\n" > "$SPEND_FILE"; spend_total').out).toBe('1.7500')
+  })
+  test('an old tally in /private/tmp is carried into the durable file once, then set aside', () => {
+    const r = sh('printf "2026-12-17 L1a 0.50\\n2026-12-17 L2a 0.25\\n" > "$SPEND_OLD_FILE"; spend_total; echo; spend_total; echo; ls "$(dirname "$SPEND_OLD_FILE")" | grep -c carried-over; wc -l < "$SPEND_FILE"')
+    expect(r.out.split('\n').map((x) => x.trim()).filter(Boolean)).toEqual(['0.7500', '0.7500', '1', '2'])
+    expect(r.err).toContain('carried 2 line(s)')
+  })
+  test('merge_rc: interrupted beats FAIL beats INCONCLUSIVE beats PASS', () => {
+    expect(val('merge_rc 0 0')).toBe('0')
+    expect(val('merge_rc 0 2')).toBe('2')
+    expect(val('merge_rc 2 1')).toBe('1')
+    expect(val('merge_rc 1 130')).toBe('130')
+    expect(val('merge_rc 0 64')).toBe('1')
+  })
+  // _cleanup_run with a stand-in tmux: only the session this run created is killed, and the run's spend is recorded
+  const cleanup = (extra) => {
+    const script = `
+      sleep() { :; }
+      tmux() { echo "tmux $*" >> "$PWD/tmux-calls.txt"; return 0; }
+      D=$PWD/run; mkdir -p "$D"; : > "$D/steps.txt"; T="tmux -L ac-live-L9-a"; SES=acL9a; TESTID=L9a
+      snap() { printf '  Total cost:            $0.0123\\n' > "$D/pane-$1.txt"; }
+      typein() { :; }; wait_idle() { return 0; }
+      ${extra}
+      _cleanup_run
+      echo "---"; cat "$PWD/tmux-calls.txt" 2>/dev/null; echo "--- spend"; cat "$SPEND_FILE" 2>/dev/null
+    `
+    return sh(script).out
+  }
+  test('an interrupted or aborted run that launched claude: its tmux session is killed and its spend is recorded', () => {
+    const out = cleanup('RUN_OWNS_TMUX=1; RUN_SPEND_DONE=0; RUN_EXIT_REASON=interrupted')
+    expect(out).toContain('tmux -L ac-live-L9-a kill-session -t acL9a')
+    expect(out).toContain('tmux -L ac-live-L9-a kill-server')
+    expect(out).toMatch(/L9a-interrupted 0\.0123/)
+  })
+  test('a run that finished normally, or never launched claude, is left alone', () => {
+    expect(cleanup('RUN_OWNS_TMUX=0; RUN_SPEND_DONE=1')).not.toContain('kill-session')
+    expect(cleanup('RUN_OWNS_TMUX=0; RUN_SPEND_DONE=0')).not.toMatch(/kill-session|L9a-/)
+    // claude launched and spend already recorded (finish was interrupted after /cost): kill, but do not count twice
+    const out = cleanup('RUN_OWNS_TMUX=1; RUN_SPEND_DONE=1')
+    expect(out).toContain('kill-session -t acL9a')
+    expect(out.split('--- spend')[1].trim()).toBe('')
+  })
+  test('the launch command quotes every path (a PLUGIN_DIR with a space survives the shell tmux hands it to)', () => {
+    const r = sh(`
+      sleep() { :; }
+      tmux() { case "$*" in *new-session*) for a in "$@"; do last=$a; done; printf '%s' "$last" > "$PWD/launch.txt";; esac; return 0; }
+      D="$PWD/run dir"; mkdir -p "$D"; LOG="$D/debug.log"; MODEL=haiku; SES=s; T="tmux -L x"; PLUGIN_DIR="$PWD/my plugin"; mkdir -p "$PLUGIN_DIR"
+      CFG_SOFT=1 CFG_HARD=2 CFG_RETRY_TURNS=1 CFG_RETRY_MINUTES=1 CFG_COUNTDOWN=0 CFG_LOOP_GUARD=1
+      step() { :; }; tick_snaps() { :; }; abort_run() { :; }; spend_guard() { return 0; }; NO_TICKS=1; EXTRA_ENV="A=1 B=two"
+      start >/dev/null 2>&1
+      cat "$PWD/launch.txt"
+    `)
+    expect(r.out).toContain('run\\ dir && env A=1 B=two claude --plugin-dir ')
+    expect(r.out).toContain('my\\ plugin')
+    expect(r.out).toContain('--debug-file ')
+    expect(r.out).toContain('run\\ dir/debug.log')
+  })
+})
+
 
 describe('lib.sh helpers (no claude, no tmux: only the text helpers are run)', () => {
   const sh = (script, input = '') => Bun.spawnSync(['bash', '-c', `source ${JSON.stringify(path.join(here, 'lib.sh'))}; ${script}`], { stdin: new TextEncoder().encode(input), env: process.env })
@@ -679,7 +1077,7 @@ describe('lib.sh helpers (no claude, no tmux: only the text helpers are run)', (
   })
   test('scratch_root_from_log: exactly one /private/tmp/claude-<uid>/s/<digits> in the log gives it; none or two give nothing', () => {
     const uid = Bun.spawnSync(['id', '-u']).stdout.toString().trim()
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-scratch-test-'))
+    const dir = mkTmp('ac-scratch-test-')
     const one = path.join(dir, 'one.log')
     fs.writeFileSync(one, `x $.fs.read: /private/tmp/claude-${uid}/s/718500579702/scratchpad/auto-compact/handoff.md\nagain /private/tmp/claude-${uid}/s/718500579702/scratchpad/x\n`)
     expect(sh(`scratch_root_from_log ${one}`).stdout.toString().trim()).toBe(`/private/tmp/claude-${uid}/s/718500579702`)

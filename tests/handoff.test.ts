@@ -248,6 +248,53 @@ describe('buildHandoffPrompt', () => {
     // Labelled: the block carries more than the bare unseen text.
     expect(block.length).toBeGreaterThan('UnseenSentinel-7f: the user said hi'.length)
   })
+
+  // M4: the unseen text is wrapped in <recent-messages> tags so a heading inside it
+  // cannot be read as part of the handoff's own structure.
+  test('M4 wraps the unseen text in <recent-messages> tags', () => {
+    const out = buildHandoffPrompt(FULL_TEMPLATE, {
+      ...baseInputs,
+      unseenText: 'UnseenSentinel-7f: the user said hi',
+    })
+    const block = between(out, 'U_START', 'U_END')
+    expect(block).toContain('<recent-messages>\nUnseenSentinel-7f: the user said hi\n</recent-messages>')
+  })
+
+  test('M4 a ## Next heading inside unseenText stays bounded inside the tags', () => {
+    const out = buildHandoffPrompt(FULL_TEMPLATE, {
+      ...baseInputs,
+      unseenText: 'assistant said:\n## Next\nship the parser',
+    })
+    const open = out.indexOf('<recent-messages>')
+    const close = out.indexOf('</recent-messages>')
+    const heading = out.indexOf('## Next')
+    expect(open).toBeGreaterThanOrEqual(0)
+    expect(close).toBeGreaterThan(open)
+    // The heading sits strictly between the open and close tags.
+    expect(heading).toBeGreaterThan(open)
+    expect(heading).toBeLessThan(close)
+    // And the wrapped text is the exact unseen text, trimmed, between the tags.
+    expect(between(out, '<recent-messages>\n', '\n</recent-messages>')).toBe('assistant said:\n## Next\nship the parser')
+  })
+
+  // M7: an unknown placeholder is a hard error, so a typo in a template swap cannot
+  // silently drop a section.
+  test('M7 an unknown placeholder throws an Error naming it', () => {
+    let caught: unknown = null
+    try {
+      buildHandoffPrompt('A {{TYPO}} B {{NOW}}', baseInputs)
+    } catch (err) {
+      caught = err
+    }
+    expect(caught instanceof Error).toBe(true)
+    expect((caught as Error).message).toContain('{{TYPO}}')
+  })
+
+  test('M7 prototype-chain names are unknown placeholders too', () => {
+    for (const name of ['CONSTRUCTOR', 'TOSTRING', 'HASOWNPROPERTY']) {
+      expect(() => buildHandoffPrompt(`x {{${name}}}`, baseInputs)).toThrow()
+    }
+  })
 })
 
 describe('splitHandoffReply', () => {
@@ -409,6 +456,42 @@ describe('buildHandoffMessage', () => {
     const m = buildHandoffMessage(params)
     expect(m.text).toContain('HANDOFF-BODY-SENTINEL-91')
     expect(m.text).toContain('RULES-BODY-SENTINEL-92')
+  })
+
+  // M-6: when a file could not be saved, the message says so instead of claiming the
+  // file is on disk; the full text stays inline either way.
+  test('M-6 handoffSaved false: no "also on disk" claim for handoff.md; says saving failed and the handoff is inline', () => {
+    const m = buildHandoffMessage({ ...params, handoffSaved: false })
+    expect(m.text).not.toContain(`## Handoff (also on disk at ${DIR}/handoff.md)`)
+    expect(m.text).toContain('## Handoff (not saved to disk — write failed; full text inline below)')
+    expect(m.text).toContain(`- ${DIR}/handoff.md — NOT updated (saving this handoff to disk failed; full handoff is inline below)`)
+    // The handoff text itself is still inline.
+    expect(m.text).toContain('HANDOFF-BODY-SENTINEL-91')
+    // The rules file is unaffected: still reported as on disk.
+    expect(m.text).toContain(`## Session rules (also on disk at ${DIR}/session-rules.md)`)
+  })
+
+  test('M-6 rulesSaved false: says the on-disk session-rules.md was not updated', () => {
+    const m = buildHandoffMessage({ ...params, rulesSaved: false })
+    expect(m.text).not.toContain(`## Session rules (also on disk at ${DIR}/session-rules.md)`)
+    expect(m.text).toContain('## Session rules (on-disk file was not updated)')
+    expect(m.text).toContain(`- ${DIR}/session-rules.md — NOT updated (reading or saving session rules failed)`)
+    // The handoff is unaffected: still reported as on disk.
+    expect(m.text).toContain(`## Handoff (also on disk at ${DIR}/handoff.md)`)
+    expect(m.text).toContain('RULES-BODY-SENTINEL-92')
+  })
+
+  test('M-6 both flags false: neither file is claimed to be on disk', () => {
+    const m = buildHandoffMessage({ ...params, handoffSaved: false, rulesSaved: false })
+    expect(m.text).not.toContain('also on disk at')
+    expect(m.text).toContain('## Handoff (not saved to disk')
+    expect(m.text).toContain('## Session rules (on-disk file was not updated)')
+  })
+
+  test('M-6 the flags are optional: absent flags keep the on-disk claims (back compatible)', () => {
+    const m = buildHandoffMessage(params)
+    expect(m.text).toContain(`## Handoff (also on disk at ${DIR}/handoff.md)`)
+    expect(m.text).toContain(`## Session rules (also on disk at ${DIR}/session-rules.md)`)
   })
 })
 

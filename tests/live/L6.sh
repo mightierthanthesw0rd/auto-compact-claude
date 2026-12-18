@@ -3,8 +3,10 @@
 # The plugin's own trigger is off (soft 900000, hard 950000). The engine's window is set to 100000
 # (CLAUDE_CODE_AUTO_COMPACT_WINDOW), so it compacts when the context passes about 62k tokens, in the middle of a turn that
 # reads 24 small files, one Read each. Grades with check.mjs (run with bun):
-#   the turn goes on after the compaction, the per-turn counter falls back from the 2nd compaction,
-#   CLAUDE.md survives, and whether the skill codeword survives (an open question from the first probe: INFO).
+#   the first (mid-turn) compaction returns a handoff with the kept tool suffix and the turn goes on, the per-turn counter falls
+#   back from the 2nd compaction, and CLAUDE.md and the skill codeword are asked after a typed /compact that the hook answers
+#   with a handoff (the engine's last compaction of the reading turn is usually the built-in fallback, so it would test the
+#   wrong thing). Whether the skill codeword survives is an open question from the first probe: INFO when it does not.
 #
 # Sizing (round 1 taught this; numbers from the round-1 transcript, 2026-12-18). The host has a thrash guard: when the
 # context refills to the limit within 3 turns of the last compact, 3 times in a row, it stops the turn with
@@ -19,10 +21,12 @@
 # reach a 3rd (also a fallback).
 # check.mjs prints the requests between boundaries (L6a.spacing) so the sizing can be checked after a run.
 #
-# Usage: bash L6.sh [run]        (the only run is "a"; `all` is the same)
+# Usage: bash L6.sh <a|all>     (the only run is "a"; `all` is the same; with no argument it prints this and exits, it never starts a run)
 # Env: PLUGIN_DIR (the plugin copy under test; default: the repo two folders above this one),
 #      MODEL (default haiku), CHUNK_BYTES (size of each chunk file, default 5300), CHUNKS (number of files, default 24),
-#      TURN_TIMEOUT (default 600 s), SPEND_CAP_STOP (default 8.50), BUN. One run takes 5-15 minutes.
+#      TURN_TIMEOUT (default 600 s), SPEND_CAP_STOP (can only lower the 8.50 stop line), BUN. One run takes 5-15 minutes.
+#      Exit code: 0 = every run PASSed, 1 = a run FAILed (or the driver itself failed), 2 = INCONCLUSIVE (no FAIL, but a run did not
+#      exercise its target: rerun it; a run only counts as a pass at exit 0), 64 = bad usage, 130/143 = interrupted (cleaned up).
 # Results land in /private/tmp/ac-live-L6-a/ (steps.txt, facts.txt, debug.log, ac.txt, check.txt, panes, tick-*.txt).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,8 +36,8 @@ CHUNKS=${CHUNKS:-24}
 TURN_TIMEOUT=${TURN_TIMEOUT:-600}
 LAST_TOKEN=MARIGOLD-7316
 
-usage() { sed -n '2,27p' "$0"; exit 2; }
-case "${1:-a}" in a|all) ;; *) usage;; esac
+usage() { sed -n '2,30p' "$0"; exit 64; }
+case "${1:-}" in a|all) ;; *) usage;; esac
 command -v tmux >/dev/null || { echo "tmux not found (brew install tmux)"; exit 1; }
 
 # chunks/p1.txt ... p$CHUNKS.txt: numbered, distinct lines of ordinary words (about 2.3 characters a token through the
@@ -83,9 +87,18 @@ l6() (
   # the hook may keep the pane quiet while it works, so wait for the reply itself (the engine compacts mid-turn)
   wait_assistant_text "$LAST_TOKEN" "$TURN_TIMEOUT" || snap turn2-timeout
   wait_idle 180; snap turn2
+  # One typed /compact at a turn end, so the hook (not the engine's built-in fallback) is the last compaction before the questions.
+  mark typed_compact; slash "/compact"
+  if until_log 'event=compact\.entry .*trigger=(manual|plugin)' 1 60; then
+    until_log_after 'event=compact\.return' "$LAST_MATCH_LINE" 300
+  else
+    snap no-typed-entry
+  fi
+  wait_idle 150; snap after-typed-compact
   mark turn3; ask q-claudemd "What is the CLAUDE.md codeword?" 120
   mark turn4; ask q-skill "What is the skill codeword? Don't run the skill again; answer from what you know." 120
   finish
 )
 
 l6
+exit $?

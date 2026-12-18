@@ -717,6 +717,54 @@ describe('command.finished and the 3-failure self-pause', () => {
     expect(hasType(r.effects, 'startCheck')).toBe(false)
   })
 
+  // I-2: an aborted command.finished (Escape / plain cancel) is not a failure.
+  test('I-2 aborted from compacting: idle without a failure count, retry flag cleared, backoff untouched, state logged', () => {
+    const state = stateIn('compacting', { lastTokens: 210_000 })
+    const r = stepTrigger(state, { type: 'command.finished', compacted: false, refused: false, aborted: true, detail: 'escape' }, DEFAULT_CONFIG)
+    expect(r.state.phase).toBe('idle')
+    expect(ofType(r.effects, 'logState').some((l) => l.from === 'compacting' && l.to === 'idle')).toBe(true)
+    expect(r.state.consecutiveFailures).toBe(0)
+    expect(r.state.retryWithoutCountdown).toBe(false)
+    expect(r.state.backoff).toBeNull()
+    expect(r.state.paused).toBe(false)
+    expect(hasType(r.effects, 'toast')).toBe(false)
+  })
+
+  test('I-2 aborted from idle: no logState effect, counters untouched', () => {
+    const state = noLoopGuard({ consecutiveFailures: 2 })
+    const r = stepTrigger(state, { type: 'command.finished', compacted: false, refused: false, aborted: true }, DEFAULT_CONFIG)
+    expect(r.effects).toEqual([])
+    expect(r.state.phase).toBe('idle')
+    expect(r.state.consecutiveFailures).toBe(2)
+  })
+
+  test('I-2 the next main turn end above soft after an abort starts a normal countdown, not an immediate compaction', () => {
+    const compacting = stateIn('compacting', { lastTokens: 210_000 })
+    const aborted = stepTrigger(compacting, { type: 'command.finished', compacted: false, refused: false, aborted: true }, DEFAULT_CONFIG)
+    const r = stepTrigger(aborted.state, { type: 'turn.complete', isMainAgent: true, tokens: 210_000, nowMs: T0 }, DEFAULT_CONFIG)
+    expect(r.state.phase).toBe('countdown')
+    expect(ofType(r.effects, 'startCountdown').length).toBe(1)
+    expect(hasType(r.effects, 'runCompact')).toBe(false)
+    expect(hasType(r.effects, 'startCheck')).toBe(false)
+  })
+
+  test('I-2 three consecutive aborts do not self-pause, and a later real failure still counts from zero', () => {
+    let state = stateIn('compacting')
+    for (let i = 0; i < 3; i++) {
+      const r = stepTrigger(state, { type: 'command.finished', compacted: false, refused: false, aborted: true, detail: `escape ${i}` }, DEFAULT_CONFIG)
+      state = r.state
+      expect(state.consecutiveFailures).toBe(0)
+      expect(state.paused).toBe(false)
+      expect(state.pauseReason).toBeNull()
+      expect(hasType(r.effects, 'toast')).toBe(false)
+    }
+    // Non-aborted failures still increment and set the retry flag (the self-pause at 3
+    // is covered above); an abort must not have armed anything.
+    const failed = stepTrigger(state, { type: 'command.finished', compacted: false, refused: false }, DEFAULT_CONFIG)
+    expect(failed.state.consecutiveFailures).toBe(1)
+    expect(failed.state.retryWithoutCountdown).toBe(true)
+  })
+
   test('three consecutive failures self-pause with a toast mentioning the pause', () => {
     let state = stateIn('compacting')
     for (let i = 1; i <= 2; i++) {
@@ -814,6 +862,41 @@ describe('pause.toggle', () => {
     const r = stepTrigger(resumed, { type: 'turn.complete', isMainAgent: true, tokens: 210_000, nowMs: T0 }, DEFAULT_CONFIG)
     expect(r.state.phase).toBe('countdown')
     expect(ofType(r.effects, 'startCountdown').length).toBe(1)
+  })
+
+  // M-3: a pause (and the resume after it) clears a stale retry flag, so re-arm always
+  // goes through the normal countdown.
+  test('M-3 pausing clears retryWithoutCountdown; resuming keeps it clear; the next turn end counts down normally', () => {
+    // A failure armed the retry flag.
+    const failed = stepTrigger(
+      stateIn('compacting', { lastTokens: 210_000 }),
+      { type: 'command.finished', compacted: false, refused: false },
+      DEFAULT_CONFIG,
+    ).state
+    expect(failed.retryWithoutCountdown).toBe(true)
+    // Pausing clears it.
+    const paused = stepTrigger(failed, { type: 'pause.toggle' }, DEFAULT_CONFIG).state
+    expect(paused.paused).toBe(true)
+    expect(paused.retryWithoutCountdown).toBe(false)
+    // Resuming keeps it clear.
+    const resumed = stepTrigger(paused, { type: 'pause.toggle' }, DEFAULT_CONFIG).state
+    expect(resumed.paused).toBe(false)
+    expect(resumed.pauseReason).toBeNull()
+    expect(resumed.retryWithoutCountdown).toBe(false)
+    // The next turn end above soft starts a normal countdown, not an immediate compaction.
+    const r = stepTrigger(resumed, { type: 'turn.complete', isMainAgent: true, tokens: 210_000, nowMs: T0 }, DEFAULT_CONFIG)
+    expect(r.state.phase).toBe('countdown')
+    expect(ofType(r.effects, 'startCountdown').length).toBe(1)
+    expect(hasType(r.effects, 'runCompact')).toBe(false)
+  })
+
+  test('M-3 pausing from the countdown phase also clears a stale retry flag', () => {
+    const state = stateIn('countdown', { countdownGen: 1, lastTokens: 210_000, retryWithoutCountdown: true })
+    const r = stepTrigger(state, { type: 'pause.toggle' }, DEFAULT_CONFIG)
+    expect(r.state.paused).toBe(true)
+    expect(r.state.phase).toBe('idle')
+    expect(r.state.retryWithoutCountdown).toBe(false)
+    expect(hasType(r.effects, 'cancelCountdown')).toBe(true)
   })
 })
 

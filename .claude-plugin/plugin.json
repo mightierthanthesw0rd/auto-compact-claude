@@ -38,7 +38,7 @@
     "countdownSeconds": {
       "type": "number",
       "title": "Countdown (seconds)",
-      "description": "Seconds the countdown banner shows before compacting. Set to 0 to skip the countdown.",
+      "description": "Seconds to wait after a turn ends before running the safety check (or compacting directly at hardThreshold). 0 skips the countdown.",
       "default": 20,
       "min": 0
     },

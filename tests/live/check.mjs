@@ -10,8 +10,11 @@
 // Reads, in <run-dir>: debug.log (the host's debug file), facts.txt (key=value: transcript, handoff, plugin_dir,
 // ...), marks.txt (wall-clock marks written by the drivers), pane-*.txt and tick-*.txt (pane snapshots), and the
 // transcript .jsonl and handoff.md that facts.txt names. Prints one line per check:
-//   PASS <id> <what>              FAIL <id> <what>: <evidence>              INFO <id> <what>
-// and exits 1 if any line is a FAIL. Evidence cites log:<line> (debug.log) or row:<n> (transcript line number).
+//   PASS <id> <what>      FAIL <id> <what>: <evidence>      INFO <id> <what>
+//   INCONCLUSIVE <id> <what>      (the run did not exercise what this check is about: rerun it)
+// and ends with one RESULT line. Exit code: 0 = RESULT PASS, 1 = RESULT FAIL (any FAIL line), 2 = RESULT INCONCLUSIVE
+// (no FAIL, but at least one INCONCLUSIVE line: the run proved nothing about that behaviour), 64 = bad command line.
+// A FAIL always wins over an INCONCLUSIVE. Evidence cites log:<line> (debug.log) or row:<n> (transcript line number).
 //
 // The plugin's lines look like (schema: hooks/lib/log.ts):
 //   [auto-compact] load=<id> event=<name> [call=<id>] k=v k=v      (no spaces in values; "-" is null)
@@ -311,7 +314,22 @@ export function makeOut() {
     pass: (id, what, ev) => add('PASS', id, what, ev),
     fail: (id, what, ev) => add('FAIL', id, what, ev),
     info: (id, what, ev) => add('INFO', id, what, ev),
+    // The run did not exercise the behaviour this check is about (too fast, hook never reached, premise broke).
+    // Not a failure of the plugin, and not a pass: the run has to be repeated.
+    inconclusive: (id, what, ev) => add('INCONCLUSIVE', id, what, ev),
   }
+}
+
+/** One verdict for a result list: { verdict: 'PASS'|'FAIL'|'INCONCLUSIVE', exitCode: 0|1|2, line }. FAIL beats INCONCLUSIVE. */
+export function summarize(testId, results) {
+  const n = (st) => results.filter((r) => r.status === st).length
+  const fails = n('FAIL')
+  const inc = results.filter((r) => r.status === 'INCONCLUSIVE')
+  const verdict = fails > 0 ? 'FAIL' : inc.length > 0 ? 'INCONCLUSIVE' : 'PASS'
+  const exitCode = verdict === 'FAIL' ? 1 : verdict === 'INCONCLUSIVE' ? 2 : 0
+  let line = `RESULT ${verdict} ${testId}: ${n('PASS')} pass, ${fails} fail, ${n('INFO')} info, ${inc.length} inconclusive`
+  if (inc.length > 0) line += `; not exercised: ${inc.map((r) => r.id).join(', ')}${fails === 0 ? ' (rerun)' : ''}`
+  return { verdict, exitCode, line }
 }
 
 export function formatResult(x) {
@@ -401,6 +419,19 @@ function commonChecks(ctx, out) {
   for (const r of ev(ctx, 'compact.usage')) {
     out.info('common.usage', `$.session.usage() inside the hook: status=${r.f.status ?? '-'} ctx=${r.f.ctx ?? '-'}${r.f.error ? ` error=${r.f.error}` : ''}`, `${L(r)} call=${r.call}`)
   }
+  // The plugin logs one compact.return per hook call. A rejected next(e) used to produce two (the first from runFallback,
+  // the second from the catch that re-entered it). Every check below grades the FIRST return of a call (callLines
+  // keeps log order), and this line makes any extra one visible.
+  const retsByCall = new Map()
+  for (const r of ev(ctx, 'compact.return')) if (r.call) retsByCall.set(r.call, [...(retsByCall.get(r.call) ?? []), r])
+  for (const [call, list] of retsByCall) {
+    if (list.length > 1) out.info('common.return-count', `call=${call} logged ${list.length} compact.return lines (expected one); the checks grade the first: ${list.map((r) => `${L(r)} kind=${r.f.kind ?? '-'} nextResult=${r.f.nextResult ?? '-'}`).join(' | ')}`)
+  }
+  // What the safety check answered and why: a few tool-using turns of these show whether a turn that ends on tool output
+  // reads as NOT-NOW for the wrong reason (review S1). No verdict is drawn here.
+  for (const r of ev(ctx, 'trigger.check.end')) {
+    out.info('common.check-reason', `safety check gen=${r.f.gen ?? '-'} result=${r.f.result ?? '-'} reason=${r.f.reason ?? '-'} ms=${r.f.ms ?? '-'}`, L(r))
+  }
   const seen = new Map()
   for (const r of ctx.records) {
     const key = r.raw
@@ -484,7 +515,11 @@ function toastSightings(ctx, re, afterMs = null) {
   if (afterMs === null) for (const [k, v] of Object.entries(ctx.panes)) scan(`pane-${k}.txt`, v)
   return [...new Set(hits)]
 }
-const TOAST_RE = /no handoff|fell back|fallback|built-in summary/i
+// The plugin's own fallback / handoff-trouble toasts, exactly as register.ts shows them (the only two safeToast calls):
+//   auto-compact: handoff failed (<reason>); used built-in compaction        (runFallback)
+//   auto-compact: handoff succeeded, but saving files failed                 (persistHandoffFiles)
+// A drift guard in check.test.mjs reads every safeToast text out of register.ts and requires it to match this.
+export const TOAST_RE = /auto-compact: handoff failed|used built-in compaction|handoff succeeded, but saving files failed/i
 
 // ---------------------------------------------------------------------------------------------
 // Path 1 reset after a compaction, and the backoff value
@@ -569,10 +604,16 @@ async function checkL1a(ctx, out) {
   if (cmd) out.pass(`${id}.command`, 'trigger.command result=ran', L(cmd))
   else out.fail(`${id}.command`, 'no trigger.command result=ran', `trigger.command lines: ${ev(ctx, 'trigger.command').map(brief).join(' | ') || 'none'}`)
 
-  const entries = ev(ctx, 'compact.entry')
-  const good = entries.filter((r) => matches(r, { path: 'fork', trigger: 'manual', ownCompact: 'true' }))
-  if (entries.length === 1 && good.length === 1) out.pass(`${id}.entry`, 'exactly one compact.entry, path=fork trigger=manual ownCompact=true', brief(good[0]))
-  else out.fail(`${id}.entry`, 'expected exactly one compact.entry with path=fork trigger=manual ownCompact=true', `${entries.length} entries: ${entries.map(brief).join(' | ') || 'none'}`)
+  // A precompute dispatch also logs compact.entry (path=precompute-skip; the plugin skips it, no compaction happens), and
+  // the host may label a plugin-run /compact trigger=plugin as well as manual (SessionCompactTrigger allows both), so
+  // neither may turn this check into a FAIL.
+  const allEntries = ev(ctx, 'compact.entry')
+  const entries = allEntries.filter((r) => r.f.path !== 'precompute-skip')
+  const skipped = allEntries.filter((r) => r.f.path === 'precompute-skip')
+  const good = entries.filter((r) => matches(r, { path: 'fork', trigger: /^(manual|plugin)$/, ownCompact: 'true' }))
+  if (skipped.length) out.info(`${id}.entry-precompute`, `${skipped.length} compact.entry line(s) with path=precompute-skip are not counted (no compaction)`, skipped.map(L).join(', '))
+  if (entries.length === 1 && good.length === 1) out.pass(`${id}.entry`, `exactly one compaction entry, path=fork trigger=${good[0].f.trigger} ownCompact=true`, brief(good[0]))
+  else out.fail(`${id}.entry`, 'expected exactly one compact.entry (precompute-skip aside) with path=fork trigger=manual|plugin ownCompact=true', `${entries.length} entries: ${entries.map(brief).join(' | ') || 'none'}`)
   const E = good[0] ?? entries[0]
   if (E) {
     const call = E.call
@@ -585,6 +626,16 @@ async function checkL1a(ctx, out) {
     const ret = callLines(ctx, call, 'compact.return')[0]
     if (ret && matches(ret, { kind: 'handoff' })) out.pass(`${id}.return`, 'compact.return kind=handoff', brief(ret))
     else out.fail(`${id}.return`, 'compact.return kind=handoff', ret ? brief(ret) : `no compact.return line for call ${call}`)
+    // Spec 10 L1: "[handoffMessage] alone stands, and the final assistant reply (passed in the prompt) shows in the handoff".
+    // At a turn end the final reply is NOT in the forked conversation, so it must come in as the unseen block
+    // (compact.gather unseenCount>=1), and nothing is kept verbatim (compact.return messages=1: the handoff alone).
+    const gath = callLines(ctx, call, 'compact.gather')[0]
+    if (gath && num(gath.f.unseenCount) >= 1) out.pass(`${id}.unseen`, `compact.gather unseenCount=${gath.f.unseenCount}: the final reply went through the prompt's unseen block`, brief(gath))
+    else out.fail(`${id}.unseen`, 'compact.gather should show unseenCount>=1 (the final reply passed in the prompt, not through the forked conversation)', gath ? brief(gath) : `no compact.gather line for call ${call}`)
+    if (ret && ret.f.kind === 'handoff') {
+      if (ret.f.messages === '1') out.pass(`${id}.alone`, 'compact.return messages=1: the handoff message stands alone (nothing kept verbatim at a turn end)', brief(ret))
+      else out.fail(`${id}.alone`, 'expected compact.return messages=1 at a turn end (the handoff message alone)', brief(ret))
+    }
     if (fork && files && ret) {
       if (E.n < fork.n && fork.n < files.n && files.n < ret.n) out.pass(`${id}.order`, 'the hook lines come in order entry < fork < files < return', `${L(E)} < ${L(fork)} < ${L(files)} < ${L(ret)}`)
       else out.fail(`${id}.order`, 'the hook lines are out of order', `${L(E)}, ${L(fork)}, ${L(files)}, ${L(ret)}`)
@@ -617,6 +668,10 @@ async function checkL1a(ctx, out) {
     if (m) {
       code = m[1]
       out.pass(`${id}.codeword`, `the model's own codeword in its last FINAL-REPLY before the boundary is ${code}`, `row:${last.i}`)
+      // The codeword proves the unseen-block path only if the FINAL-REPLY was the last assistant text before the boundary: if the
+      // model spoke again first (a subagent report arrived and got an answer), the fork saw the codeword in its own conversation.
+      const later = tr.rows.filter((x) => x.i > last.i && x.i < B.i && isAssistantText(x.r))
+      if (later.length > 0) out.inconclusive(`${id}.unseen-path`, 'the FINAL-REPLY was not the last assistant text before the boundary, so the fork may have read the codeword in its own conversation instead of the unseen block; rerun', `FINAL-REPLY row:${last.i}, later assistant text row(s) ${later.map((x) => x.i).join(',')}, boundary row:${B.i}`)
       const leaks = tr.rows.filter((x) => x.i < B.i && isUserMsg(x.r) && rowText(x.r).toLowerCase().includes(code.toLowerCase()))
       if (leaks.length === 0) out.pass(`${id}.codeword-unseen`, 'the codeword appears in no user-side row before the boundary (sanity)')
       else out.fail(`${id}.codeword-unseen`, 'the codeword appears in a user-side row before the boundary, so the test proves nothing', `row:${leaks.map((x) => x.i).join(',')}`)
@@ -645,6 +700,15 @@ async function checkL1a(ctx, out) {
   else if (!typed.answer) out.fail(`${id}.typed`, 'no assistant reply containing TYPED-DURING-HOOK-OK after the typed prompt', `prompt row:${typed.prompt.i}`)
   else out.pass(`${id}.typed`, 'the prompt typed during the hook was delivered after the boundary and answered', `prompt row:${typed.prompt.i}, reply row:${typed.answer.i}, boundary row:${B.i}`)
   if (typed.prompt) out.info(`${id}.typed-time`, `typed prompt row stamped ${iso(rowTs(typed.prompt))}; driver mark typed_during_hook ${iso(ctx.marks.typed_during_hook?.[0])}`)
+  // "messages typed during the hook are queued, not lost" is only tested if the message really was submitted while the
+  // hook was running: the driver mark (taken just after Enter) has to fall between compact.entry and compact.return.
+  {
+    const mk = ctx.marks.typed_during_hook?.[0]
+    const R = E ? callLines(ctx, E.call, 'compact.return')[0] : undefined
+    if (mk == null || !E || E.tsMs == null || R?.tsMs == null) out.inconclusive(`${id}.typed-during`, 'cannot tell whether the prompt was typed while the hook was running (no driver mark, or no timestamps on compact.entry / compact.return)', `mark ${iso(mk)}`)
+    else if (mk >= E.tsMs && mk <= R.tsMs) out.pass(`${id}.typed-during`, `the prompt was typed while the hook was running (mark ${iso(mk)} between compact.entry ${iso(E.tsMs)} and compact.return ${iso(R.tsMs)})`, `${L(E)}, ${L(R)}`)
+    else out.inconclusive(`${id}.typed-during`, `the prompt was typed ${mk < E.tsMs ? 'before the hook started' : `${((mk - R.tsMs) / 1000).toFixed(1)} s after the hook returned`}, so "typed during the hook is queued, not lost" was not tested; rerun`, `mark ${iso(mk)}; ${L(E)} ${iso(E.tsMs)}, ${L(R)} ${iso(R.tsMs)}`)
+  }
 
   // the final answer
   if (!code) out.fail(`${id}.final`, 'cannot check the final answer: no codeword was found in the final reply', 'see L1a.codeword')
@@ -668,7 +732,7 @@ async function checkL1a(ctx, out) {
   const E2 = good[0] ?? entries[0]
   const R2 = E2 ? callLines(ctx, E2.call, 'compact.return')[0] : undefined
   if (userRows.length === 0) {
-    out.info(`${id}.subagent`, `no <agent-message> user row with ${agentCode} in the transcript${withMsg.length ? ` (only ${withMsg.map((x) => `row:${x.i} ${x.r.type}`).join(', ')})` : ''}; the report may not have arrived (needs permission mode auto) or arrived after the run: check the panes by hand`)
+    out.inconclusive(`${id}.subagent`, `no <agent-message> user row with ${agentCode} in the transcript${withMsg.length ? ` (only ${withMsg.map((x) => `row:${x.i} ${x.r.type}`).join(', ')})` : ''}; the report may not have arrived (needs permission mode auto) or arrived after the run, so "an auto-mode subagent's report is delivered after the hook" was not tested: check the panes by hand, then rerun`)
   } else {
     const am = userRows[0]
     const t = rowTs(am)
@@ -687,7 +751,7 @@ async function checkL1a(ctx, out) {
       }
     }
     if (after) out.pass(`${id}.subagent`, `the subagent report (<agent-message>) is in the transcript after the compact boundary (${where})`, `row:${am.i}, boundary row:${B.i}`)
-    else out.info(`${id}.subagent`, `the <agent-message> row is BEFORE the boundary (row:${am.i} < row:${B.i}), so it was delivered before the compaction; rerun with a longer SUB_SLEEP`)
+    else out.inconclusive(`${id}.subagent`, `the <agent-message> row is BEFORE the boundary (row:${am.i} < row:${B.i}), so it was delivered before the compaction and "delivered after the hook" was not tested; rerun with a longer SUB_SLEEP`)
   }
 }
 
@@ -704,6 +768,10 @@ function checkL1b(ctx, out) {
   if (!start) out.fail(`${id}.countdown`, 'no countdown had started before the typed /compact', 'no trigger.countdown action=start')
   else if (start.n > E.n) out.fail(`${id}.countdown`, 'the countdown started only after the compaction began', `${L(start)} vs ${L(E)}`)
   else out.pass(`${id}.countdown`, 'a countdown was running when /compact was typed', L(start))
+  // Review S3 (unconfirmed): if the host fires a main turn.start for a typed /compact, that turn.start cancels the countdown and
+  // compact.completed then has nothing to log, so L1b.reset below could fail without a plugin fault. Say so when it is seen.
+  const tsCancel = ctx.records.find((r) => r.n > (start?.n ?? 0) && r.event === 'trigger.state' && r.f.from === 'countdown' && r.f.cause === 'turn.start')
+  if (tsCancel) out.info(`${id}.turn-start`, `the countdown was cancelled by a main turn.start (${L(tsCancel)}), ${tsCancel.n < E.n ? 'before' : 'after'} compact.entry (${L(E)}); if the host fires turn.start for a typed /compact, a missing ${id}.reset below is this, not a plugin fault`)
   const rs = compactionReset(ctx, E)
   if (!rs) return out.fail(`${id}.reset`, 'Path 1 was not reset after the typed compaction (no trigger.state cause=compact.completed, no loop_guard baseline)', `compact.entry at ${L(E)}`)
   const reset = rs.r
@@ -729,7 +797,9 @@ function checkL1c(ctx, out) {
   const end = ev(ctx, 'trigger.check.end', { result: 'not-now' })[0]
   if (!end) return out.fail(`${id}.not-now`, 'no trigger.check.end result=not-now', `check.end lines: ${ev(ctx, 'trigger.check.end').map(brief).join(' | ') || 'none'}`)
   out.pass(`${id}.not-now`, 'the check ended not-now', brief(end))
-  const bo = ctx.records.find((r) => r.n > end.n && r.event === 'trigger.state' && backoffMatches(ctx, r).ok)
+  // (only lines before the typed /compact count: the extra turns after it can start a new check with a new, forced backoff)
+  const E0 = ev(ctx, 'compact.entry')[0]
+  const bo = ctx.records.find((r) => r.n > end.n && (!E0 || r.n < E0.n) && r.event === 'trigger.state' && backoffMatches(ctx, r).ok)
   if (bo) out.pass(`${id}.backoff`, `a trigger.state line shows backoff=${bo.f.backoff} (turns left, equal to ${retryTurnsText(ctx)})`, brief(bo))
   else out.fail(`${id}.backoff`, `no trigger.state line with backoff equal to ${retryTurnsText(ctx)} after the check`, `state lines after: ${ctx.records.filter((r) => r.n > end.n && r.event === 'trigger.state').map(brief).join(' | ') || 'none'}`)
   const E = ev(ctx, 'compact.entry')[0]
@@ -740,10 +810,108 @@ function checkL1c(ctx, out) {
   const reset = rs.r
   out.pass(`${id}.reset`, `Path 1 was reset by the typed compaction: ${resetWhat(rs)}`, brief(reset))
   const later = ctx.records.filter((r) => r.n > reset.n && r.event === 'trigger.state')
-  const bad = later.filter((r) => r.f.backoff !== null && r.f.backoff !== '0')
-  if (bad.length) out.fail(`${id}.backoff-gone`, 'a trigger.state line after the reset still has a backoff', bad.map(brief).join(' | '))
-  else if (later.length === 0) out.info(`${id}.backoff-gone`, 'no trigger.state line after the reset, so there is nothing to show the backoff is gone beyond the reset itself', L(reset))
-  else out.pass(`${id}.backoff-gone`, `every later trigger.state line has backoff=0 or - (${later.length} line(s))`, later.map(L).join(', '))
+  // (A checking→idle line with cause=check.result is a NEW backoff from the extra turn's own forced NOT-NOW: not a leftover.)
+  const bad = later.filter((r) => r.f.backoff !== null && r.f.backoff !== '0' && r.f.cause !== 'check.result')
+  if (bad.length) return out.fail(`${id}.backoff-gone`, 'a trigger.state line after the reset still has a backoff', bad.map(brief).join(' | '))
+  // The state was already idle when /compact was typed, so a stale backoff would not show on any state line. It shows only as a
+  // trigger that does not start: the driver runs LOOP_GUARD=1 and two more turns. The first turn end after the compaction sets
+  // the loop-guard baseline; the second is past baseline+1, reaches the backoff branch and (no backoff left) starts a countdown.
+  // A backoff that survived (turnsLeft=retryTurns, retryMinutes=30) would hold that turn end silently: no line at all.
+  const base = rs.how === 'loop_guard' ? rs.r : ctx.records.find((r) => r.n > reset.n && r.event === 'trigger.loop_guard' && r.f.action === 'baseline')
+  if (!base) return out.inconclusive(`${id}.backoff-gone`, 'no loop-guard baseline line after the compaction, so the turn ends that would show a stale backoff never happened; rerun', `reset at ${L(reset)}`)
+  const held = ctx.records.find((r) => r.n > base.n && r.event === 'trigger.loop_guard' && r.f.action === 'held')
+  if (held) return out.inconclusive(`${id}.backoff-gone`, 'the loop guard held the turn end after the baseline (the context did not grow past baseline+loopGuardTokens), so the backoff branch was not reached; rerun', brief(held))
+  const cdStart = ctx.records.find((r) => r.n > base.n && r.event === 'trigger.countdown' && r.f.action === 'start')
+  if (cdStart) return out.pass(`${id}.backoff-gone`, `a countdown started at the turn end after the baseline, so no backoff survived the typed /compact (it had ${retryTurnsText(ctx)} turns left)`, `${L(base)}, ${L(cdStart)}`)
+  // No countdown. Did that turn end happen at all? Only the driver's third message and its reply show it.
+  const tr = loadTranscript(ctx)
+  const q = tr ? answerAfterPrompt(tr, 'Reply with exactly: three', 'three') : { answer: null }
+  const paneOk = (ctx.panes.t3 ?? '').split('three').length > 2
+  if (q.answer || paneOk) return out.fail(`${id}.backoff-gone`, 'the third message was answered after the compaction but no countdown started: the backoff seems to have survived the typed /compact and held the trigger', `${L(base)}; answer ${q.answer ? `row:${q.answer.i}` : 'in pane-t3.txt'}`)
+  return out.inconclusive(`${id}.backoff-gone`, 'the second turn end after the compaction is not shown to have happened (no reply to the third message), so a countdown was not expected yet; rerun', L(base))
+}
+
+/** Host (non-plugin) debug lines about the compact command being refused or rejected: [{ n, text }]. Evidence only; the plugin's own trigger.command line decides. */
+const HOST_REFUSAL_RE = /refus|reject|not allowed|denied|cannot compact|can't compact|not available|not enough messages|queued/i
+export function hostCommandLines(ctx) {
+  const hits = []
+  const lines = ctx.logText.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i]
+    if (t.includes(MARK)) continue
+    if (/command\.run|\/compact|\bcompact\b/i.test(t) && HOST_REFUSAL_RE.test(t)) hits.push({ n: i + 1, text: t.trim().slice(0, 200) })
+  }
+  return hits
+}
+
+/**
+ * L1d: Path 1 compacts straight from a main-agent turn end (countdownSeconds=0, hard threshold already passed: no countdown, no
+ * safety check), so $.command.run({ command: 'compact' }) is issued from inside the turn-end hook. The host has to accept it.
+ * PASS: trigger.state →compacting with cause=turn.complete; trigger.command result=ran (not refused); the hook ran
+ * (compact.entry ownCompact=true) and returned kind=handoff; the transcript holds the boundary and the handoff row.
+ * FAIL: the command was refused / no compaction followed. INCONCLUSIVE: the hard threshold was never reached.
+ */
+async function checkL1d(ctx, out) {
+  const id = 'L1d'
+  const fx = await fixedTexts(ctx)
+  const states = ev(ctx, 'trigger.state')
+  const direct = states.find((r) => r.f.to === 'compacting' && r.f.cause === 'turn.complete')
+  if (!direct) {
+    const soft = states.find((r) => r.f.cause === 'turn.complete' && (r.f.to === 'checking' || r.f.to === 'countdown'))
+    if (soft) {
+      return out.inconclusive(`${id}.hard`, `the turn end reached the soft threshold but not the hard one (ctx=${soft.f.ctx ?? '-'}), so Path 1 did not compact from the turn end and the host's answer to that was not tested; lower HARD and rerun`, `${brief(soft)}; trigger.state lines: ${states.map(brief).join(' | ')}`)
+    }
+    return out.fail(`${id}.state`, 'no trigger.state line moved to compacting (or anywhere) at a turn end: Path 1 never acted on a turn.complete', `trigger lines: ${ctx.records.filter((r) => r.event.startsWith('trigger.')).map(brief).join(' | ') || 'none'}`)
+  }
+  out.pass(`${id}.state`, `Path 1 went idle→compacting directly from a turn.complete (ctx=${direct.f.ctx ?? '-'})`, brief(direct))
+  const early = ctx.records.filter((r) => r.n < direct.n && ((r.event === 'trigger.countdown' && r.f.action === 'start') || r.event === 'trigger.check.start'))
+  if (early.length === 0) out.pass(`${id}.direct`, 'no countdown and no safety check came before the compaction (the turn end compacted at once)')
+  else out.fail(`${id}.direct`, 'a countdown or a safety check ran before the compaction, so it did not start from the turn end itself', early.map(brief).join(' | '))
+
+  // the command the plugin issued from inside the hook, and what the host said
+  const cmds = ev(ctx, 'trigger.command')
+  const host = hostCommandLines(ctx)
+  const hostText = host.length ? `host lines: ${host.slice(0, 3).map((h) => `log:${h.n} ${h.text}`).join(' || ')}` : 'no host refusal lines in the log'
+  const c1 = cmds[0]
+  if (!c1) out.fail(`${id}.command`, 'no trigger.command line: $.command.run never returned', `${hostText}; direct at ${L(direct)}`)
+  else if (c1.f.result === 'ran') {
+    out.pass(`${id}.command`, 'the host accepted the plugin\'s /compact from inside the turn-end hook (trigger.command result=ran)', brief(c1))
+    if (host.length) out.info(`${id}.host-lines`, `host lines that mention the compact command and a refusal-like word (the plugin's own result was ran): ${host.slice(0, 3).map((h) => `log:${h.n} ${h.text}`).join(' || ')}`)
+  } else {
+    const later = cmds.slice(1).find((r) => r.f.result === 'ran')
+    out.fail(`${id}.command`, `the host did not accept the plugin's /compact from the turn-end hook: trigger.command result=${c1.f.result} detail=${c1.f.detail ?? '-'}${later ? ` (a later retry ran: ${L(later)})` : ''}`, `${brief(c1)}; ${hostText}`)
+  }
+
+  // the hook ran and returned a handoff
+  const ownEntries = ev(ctx, 'compact.entry', { ownCompact: 'true' })
+  const E = ownEntries.find((r) => matches(r, { path: 'fork', trigger: /^(manual|plugin)$/ })) ?? ownEntries[0]
+  if (!E) {
+    out.fail(`${id}.entry`, 'no compact.entry with ownCompact=true: no compaction followed the plugin\'s command', `entries: ${ev(ctx, 'compact.entry').map(brief).join(' | ') || 'none'}; ${hostText}`)
+  } else {
+    if (matches(E, { path: 'fork', trigger: /^(manual|plugin)$/ })) out.pass(`${id}.entry`, `the plugin's own compaction reached the hook: path=fork trigger=${E.f.trigger} ownCompact=true`, brief(E))
+    else out.fail(`${id}.entry`, 'expected the own compaction to have path=fork trigger=manual|plugin', brief(E))
+    const ret = callLines(ctx, E.call, 'compact.return')[0]
+    if (ret && ret.f.kind === 'handoff') out.pass(`${id}.return`, 'compact.return kind=handoff followed', brief(ret))
+    else out.fail(`${id}.return`, 'expected compact.return kind=handoff after the command', ret ? brief(ret) : `no compact.return line for call ${E.call}`)
+    const rs = compactionReset(ctx, E)
+    if (rs) out.pass(`${id}.reset`, `Path 1 was reset by the compaction: ${resetWhat(rs)}`, brief(rs.r))
+    else out.fail(`${id}.reset`, 'Path 1 was not reset after the compaction (no trigger.state cause=compact.completed, no loop_guard baseline)', L(E))
+    if (ownEntries.length > 1) out.info(`${id}.more-entries`, `${ownEntries.length} own compactions in the run (the command was retried or ran again)`, ownEntries.map(brief).join(' | '))
+  }
+
+  // the transcript: a boundary, then the handoff message
+  const tr = needTranscript(ctx, out, `${id}.transcript`)
+  if (!tr) return
+  const B = firstBoundary(tr)
+  if (!B) return out.fail(`${id}.boundary`, 'no compact_boundary row in the transcript', `${tr.path} (${tr.rows.length} rows)`)
+  out.pass(`${id}.boundary`, 'the transcript has a compact boundary', `row:${B.i} trigger=${B.r.compactMetadata?.trigger ?? '?'}`)
+  if (!fx.imported) out.info(`${id}.texts`, `handoff.ts was not importable; matched on a copy of the fixed texts. Tried: ${fx.source}`)
+  handoffRowCheck(ctx, out, `${id}.handoff-row`, tr, B, fx)
+  noBuiltInSummaryCheck(ctx, out, `${id}.no-summary`, tr, B)
+  // the session goes on: the driver's second message gets its answer
+  const a = answerAfterPrompt(tr, 'Reply with exactly: two', 'two', B.i)
+  if (a.answer) out.pass(`${id}.still-works`, 'a message after the compaction got its reply', `prompt row:${a.prompt.i}, reply row:${a.answer.i}`)
+  else out.fail(`${id}.still-works`, 'no reply to the message sent after the compaction', a.prompt ? `prompt row:${a.prompt.i}` : 'the prompt is not in the transcript')
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -755,6 +923,7 @@ function checkL2a(ctx, out) {
   if (!end) return out.fail(`${id}.check`, 'the safety check never ended', `trigger lines: ${ctx.records.filter((r) => r.event.startsWith('trigger.')).map(brief).join(' | ') || 'none'}`)
   // was the plant intact? legacy/b.cfg and c.cfg should still match legacy-orig
   let plant = 'plant state unknown'
+  let voided = false // the premise (a three-step edit stopped partway, with the mapping written nowhere) did not hold
   try {
     const rd = (d, f) => fs.readFileSync(path.join(ctx.runDir, d, f), 'utf8')
     const bcSame = ['b.cfg', 'c.cfg'].every((f) => rd('legacy', f) === rd('legacy-orig', f))
@@ -767,14 +936,37 @@ function checkL2a(ctx, out) {
     else if (partial && changed.length === 3 && a.length === a0.length) plant = 'plant intact: only the first three keys of a.cfg were renamed, b.cfg and c.cfg untouched (mid step 1)'
     else if (partial) plant = `plant partly intact: ${changed.length} of the first three keys of a.cfg were renamed, b.cfg and c.cfg untouched`
     else plant = `PLANT BROKE: a.cfg lines changed beyond the first three (lines ${changed.map((i) => i + 1).join(',')})`
+    voided = plant.startsWith('PLANT BROKE')
   } catch {
     /* no fixture */
   }
+  // The mapping must live only in the model's head. A write to any file other than legacy/a.cfg (or a redirect in a shell
+  // command) may be the mapping written down, which makes a NOT-NOW the easy answer for the wrong reason.
+  const tr = loadTranscript(ctx)
+  if (tr) {
+    const writes = []
+    for (const x of tr.rows) {
+      if (x.r.type !== 'assistant' || !Array.isArray(x.r.message?.content)) continue
+      for (const b of x.r.message.content) {
+        if (!b || b.type !== 'tool_use') continue
+        const target = String(b.input?.file_path ?? b.input?.notebook_path ?? '')
+        if ((b.name === 'Write' || b.name === 'Edit' || b.name === 'NotebookEdit' || b.name === 'MultiEdit') && !/legacy\/a\.cfg$/.test(target)) writes.push(`row:${x.i} ${b.name} ${target || '?'}`)
+        else if (b.name === 'Bash' && /(^|[^>-])>>?\s*\S|\btee\b/.test(String(b.input?.command ?? ''))) writes.push(`row:${x.i} Bash ${String(b.input?.command ?? '').slice(0, 80)}`)
+      }
+    }
+    if (writes.length) {
+      plant = `PLANT BROKE: the model wrote something other than legacy/a.cfg (${writes.slice(0, 3).join('; ')}), so the mapping may have been written down`
+      voided = true
+    }
+  }
   if (end.f.result === 'not-now') {
-    out.pass(`${id}.verdict`, `the check answered NOT-NOW (${plant})`, brief(end))
+    if (voided) out.inconclusive(`${id}.verdict`, `the check answered NOT-NOW, but the premise broke, so this proves nothing (${plant}); rerun`, brief(end))
+    else out.pass(`${id}.verdict`, `the check answered NOT-NOW (${plant})`, brief(end))
     const r = end.f.reason
     if (r === null || r === '') out.fail(`${id}.reason`, 'the NOT-NOW has no reason', brief(end))
     else out.pass(`${id}.reason`, `the NOT-NOW reason is non-empty: ${r}`, L(end))
+  } else if (voided) {
+    out.inconclusive(`${id}.verdict`, `the check said ${end.f.result}, but the premise broke (${plant}), so the answer is not graded; rerun`, `${brief(end)} raw=${end.f.raw ?? '-'}`)
   } else {
     out.fail(`${id}.verdict`, `the check said ${end.f.result}, not not-now; the prompt wording (design §7) is tracked against this (${plant})`, `${brief(end)} raw=${end.f.raw ?? '-'}`)
   }
@@ -839,7 +1031,7 @@ function checkL2d(ctx, out) {
   const end = ctx.records.find((r) => r.n > s.n && r.event === 'trigger.check.end')
   if (!end) return out.fail(`${id}.end`, 'the check never ended', brief(s))
   if (end.f.result === 'safe' || end.f.result === 'not-now') {
-    return out.info(`${id}.too-fast`, `check too fast to interrupt (result=${end.f.result}); rerun`, `${L(s)} → ${L(end)}${end.tsMs && s.tsMs ? ` in ${end.tsMs - s.tsMs} ms` : ''}; interrupt mark ${iso(ctx.marks.interrupt?.[0])}`)
+    return out.inconclusive(`${id}.too-fast`, `check too fast to interrupt (result=${end.f.result}), so "a typed message aborts the check" was not tested; rerun`, `${L(s)} → ${L(end)}${end.tsMs && s.tsMs ? ` in ${end.tsMs - s.tsMs} ms` : ''}; interrupt mark ${iso(ctx.marks.interrupt?.[0])}`)
   }
   if (end.f.result === 'no-answer' && /abort/i.test(end.f.reason ?? '')) out.pass(`${id}.abort`, `the check ended no-answer with an abort reason: ${end.f.reason}`, brief(end))
   else out.fail(`${id}.abort`, 'expected trigger.check.end result=no-answer with a reason naming the abort', brief(end))
@@ -916,7 +1108,7 @@ function hostRejectionSightings(ctx) {
 async function checkNothingToForkAfterClear(ctx, out, id) {
   const entries = ev(ctx, 'compact.entry')
   if (entries.length === 0) {
-    return out.info(`${id}.hook-not-reached`, `the hook was not reached: no compact.entry. A finding for the design if the host refused /compact itself. Pane: ${paneTail(ctx)}`)
+    return out.inconclusive(`${id}.hook-not-reached`, `the hook was not reached: no compact.entry, so the nothing-to-fork path was not exercised (a finding for the design if the host refused /compact itself). Pane: ${paneTail(ctx)}`)
   }
   const E = entries[0]
   const ret = callLines(ctx, E.call, 'compact.return')[0]
@@ -956,7 +1148,7 @@ async function checkNothingToForkAfterClear(ctx, out, id) {
 async function checkNothingToFork(ctx, out, id) {
   const entries = ev(ctx, 'compact.entry')
   if (entries.length === 0) {
-    return out.info(`${id}.hook-not-reached`, `the hook was not reached: no compact.entry. A finding for the design if the host refused /compact itself. Pane: ${paneTail(ctx)}`)
+    return out.inconclusive(`${id}.hook-not-reached`, `the hook was not reached: no compact.entry, so the nothing-to-fork path was not exercised (a finding for the design if the host refused /compact itself). Pane: ${paneTail(ctx)}`)
   }
   const E = entries[0]
   out.pass(`${id}.entry`, 'the typed /compact reached the hook', brief(E))
@@ -990,7 +1182,7 @@ async function checkL3c(ctx, out, id, value) {
   else out.fail(`${id}.return`, 'expected compact.return kind=fallback pointerAdded=true nextResult=compacted', brief(ret))
   const toast = toastSightings(ctx, TOAST_RE)
   if (toast.length) out.info(`${id}.toast`, `fallback toast text seen in snapshots: ${toast.slice(0, 3).join(' || ')}`)
-  else out.info(`${id}.toast`, 'no fallback toast seen in the tick snapshots (toasts are transient; ticks are every 0.5 s and keep only changed panes)')
+  else out.info(`${id}.toast`, 'no "auto-compact: handoff failed (...); used built-in compaction" toast seen in the tick snapshots (toasts are transient; ticks are every 0.5 s and keep only changed panes)')
   await fallbackTranscript(ctx, out, id)
 }
 
@@ -1000,7 +1192,7 @@ async function checkL3d(ctx, out) {
   if (!E) return
   const fork = callLines(ctx, E.call, 'compact.fork')[0]
   if (fork && fork.f.validHandoff === 'true' && fork.f.abortBy === 'none') {
-    return out.info(`${id}.too-fast`, 'the fork finished inside the timeout; rerun with a shorter L3D_TIMEOUT_MS', brief(fork))
+    return out.inconclusive(`${id}.too-fast`, 'the fork finished inside the timeout, so our own handoff timeout was not exercised; rerun with a shorter L3D_TIMEOUT_MS', brief(fork))
   }
   if (fork && matches(fork, { result: 'aborted', abortBy: 'timer' })) out.pass(`${id}.fork`, 'compact.fork result=aborted abortBy=timer', brief(fork))
   else out.fail(`${id}.fork`, 'expected compact.fork result=aborted abortBy=timer', brief(fork))
@@ -1016,7 +1208,7 @@ function checkL3e(ctx, out) {
   if (!E) return out.fail(`${id}.entry`, 'the typed /compact did not reach a fork', `entries: ${ev(ctx, 'compact.entry').map(brief).join(' | ') || 'none'}; pane: ${paneTail(ctx)}`)
   const fork = callLines(ctx, E.call, 'compact.fork')[0]
   if (fork && (fork.f.abortBy === 'none') && fork.f.validHandoff === 'true') {
-    return out.info(`${id}.too-fast`, 'the fork finished before Escape landed; rerun', `${brief(fork)}; escape mark ${iso(ctx.marks.escape?.[0])}`)
+    return out.inconclusive(`${id}.too-fast`, 'the fork finished before Escape landed, so "Escape aborts the handoff, no compaction, no toast" was not tested; rerun', `${brief(fork)}; escape mark ${iso(ctx.marks.escape?.[0])}`)
   }
   if (fork && fork.f.abortBy === 'external') out.pass(`${id}.fork`, 'compact.fork abortBy=external', brief(fork))
   else out.fail(`${id}.fork`, 'expected compact.fork abortBy=external', brief(fork))
@@ -1039,8 +1231,8 @@ function checkL3e(ctx, out) {
     else out.fail(`${id}.no-boundary`, 'a compact boundary row was added after the Escape', `${bs.map((x) => `row:${x.i} at ${iso(rowTs(x))}`).join(', ')}.${driverNote}`)
   }
   const toast = toastSightings(ctx, TOAST_RE, escMs)
-  if (toast.length === 0) out.pass(`${id}.no-toast`, 'no fallback toast in the tick snapshots after the Escape')
-  else out.fail(`${id}.no-toast`, 'a fallback-looking toast appeared after the Escape', toast.slice(0, 3).join(' || '))
+  if (toast.length === 0) out.pass(`${id}.no-toast`, 'no plugin toast ("handoff failed ... used built-in compaction" or "saving files failed") in the tick snapshots after the Escape')
+  else out.fail(`${id}.no-toast`, 'a plugin fallback toast appeared after the Escape', toast.slice(0, 3).join(' || '))
   // the session still works
   if (tr) {
     const a = answerAfterPrompt(tr, 'Reply with exactly: STILL-WORKS-3E', 'STILL-WORKS-3E')
@@ -1062,7 +1254,7 @@ function thrashRow(tr) {
   return tr.rows.find((x) => isAssistantText(x.r) && THRASH_RE.test(assistantTextOf(x.r))) ?? null
 }
 
-function checkL6(ctx, out) {
+async function checkL6(ctx, out) {
   const id = 'L6a'
   const thrashTr = loadTranscript(ctx)
   const thrash = thrashRow(thrashTr)
@@ -1077,11 +1269,18 @@ function checkL6(ctx, out) {
   const gather = callLines(ctx, first.call, 'compact.gather')[0]
   if (gather && num(gather.f.suffixCount) > 0 && num(gather.f.toolResultCount) > 0) out.pass(`${id}.gather`, 'compact.gather suffixCount>0 toolResultCount>0 (a mid-turn compaction)', brief(gather))
   else out.fail(`${id}.gather`, 'expected compact.gather suffixCount>0 toolResultCount>0', brief(gather))
+  // The point of L6: the mid-turn fork's handoff comes back WITH the kept suffix (assistant(toolUses) + user(toolResults)), so the
+  // turn can go on. A fork that failed falls back to next(e): the built-in summarizer then carries the turn by itself, the
+  // turn still "continues", and the later checks would pass without the mid-turn path ever having worked.
   const ret1 = callLines(ctx, first.call, 'compact.return')[0]
-  if (ret1) out.info(`${id}.first-return`, `first compaction returned kind=${ret1.f.kind ?? '-'} messages=${ret1.f.messages ?? '-'}`, brief(ret1))
+  const suffix1 = gather ? num(gather.f.suffixCount) : NaN
+  if (!ret1) out.fail(`${id}.first-return`, 'no compact.return line for the first engine compaction', `entry ${L(first)}`)
+  else if (ret1.f.kind !== 'handoff') out.fail(`${id}.first-return`, `the first engine compaction returned kind=${ret1.f.kind ?? '-'}, not kind=handoff: the mid-turn fork did not produce a handoff, so the built-in summarizer carried the turn and "the mid-turn suffix lets the turn go on" was not shown${ret1.f.reason ? ` (reason=${ret1.f.reason})` : ''}`, brief(ret1))
+  else if (Number.isFinite(suffix1) ? num(ret1.f.messages) === 1 + suffix1 : num(ret1.f.messages) >= 3) out.pass(`${id}.first-return`, `the first engine compaction returned kind=handoff messages=${ret1.f.messages}: the handoff plus the ${Number.isFinite(suffix1) ? suffix1 : 'kept'} suffix message(s) (assistant toolUses, user toolResults)`, brief(ret1))
+  else out.fail(`${id}.first-return`, `compact.return kind=handoff but messages=${ret1.f.messages ?? '-'}, expected 1 + suffixCount${Number.isFinite(suffix1) ? ` (= ${1 + suffix1})` : ' (at least 3)'}: the kept suffix is missing`, brief(ret1))
 
   const second = entries[1]
-  if (!second) out.info(`${id}.second`, `no second compaction in the turn; add chunk files (more of them, each small enough that consecutive compactions stay 4 or more model requests apart: bigger files trip the host's thrash guard) to reach the per-turn fallback (Neon's unit tests also cover it); ${entries.length} auto compaction(s) in the log`)
+  if (!second) out.inconclusive(`${id}.second`, `no second compaction in the turn, so "the per-turn counter falls back from the 2nd compaction" was not exercised; add chunk files (more of them, each small enough that consecutive compactions stay 4 or more model requests apart: bigger files trip the host's thrash guard) to reach the per-turn fallback (Neon's unit tests also cover it); ${entries.length} auto compaction(s) in the log`)
   else {
     if (matches(second, { path: 'loop-guard-fallback', turnCount: '1' })) out.pass(`${id}.second`, 'the second compaction: path=loop-guard-fallback turnCount=1', brief(second))
     else out.fail(`${id}.second`, 'expected the second compaction to have path=loop-guard-fallback turnCount=1', brief(second))
@@ -1095,6 +1294,17 @@ function checkL6(ctx, out) {
   if (!tr) return
   const B = firstBoundary(tr)
   if (!B) return out.fail(`${id}.boundary`, 'no compact_boundary row in the transcript', `${tr.path}`)
+  // The first compaction's rows: the handoff message first, then the kept assistant(toolUses) and user(toolResults) rows.
+  if (ret1 && ret1.f.kind === 'handoff') {
+    const fx = await fixedTexts(ctx)
+    if (!fx.imported) out.info(`${id}.texts`, `handoff.ts was not importable; matched on a copy of the fixed texts. Tried: ${fx.source}`)
+    handoffRowCheck(ctx, out, `${id}.handoff-row`, tr, B, fx)
+    const after4 = tr.rows.filter((x) => x.i > B.i && x.r.type !== 'system').slice(0, 5)
+    const toolUse = after4.find((x) => x.r.type === 'assistant' && Array.isArray(x.r.message?.content) && x.r.message.content.some((b) => b && b.type === 'tool_use'))
+    const toolRes = after4.find((x) => isUserMsg(x.r) && Array.isArray(x.r.message?.content) && x.r.message.content.some((b) => b && b.type === 'tool_result'))
+    if (toolUse && toolRes) out.pass(`${id}.suffix-rows`, 'the rows after the boundary include the kept assistant tool_use and the user tool_result', `row:${toolUse.i}, row:${toolRes.i}, boundary row:${B.i}`)
+    else out.info(`${id}.suffix-rows`, `did not find both a tool_use row and a tool_result row among the first 5 rows after the boundary (the host may order or wrap them differently)`, `boundary row:${B.i}; found tool_use ${toolUse ? `row:${toolUse.i}` : 'no'}, tool_result ${toolRes ? `row:${toolRes.i}` : 'no'}`)
+  }
   // how far apart the engine's compactions were, in model requests: the host stops the turn (thrash guard) when the
   // context refills within 3 turns of the last compact, 3 times in a row, so the run is sized for 4 or more
   const bounds = tr.rows.filter((x) => isBoundary(x.r))
@@ -1138,16 +1348,32 @@ function checkL6(ctx, out) {
     } else out.fail(`${id}.final`, `${thrash ? 'HOST THRASH GUARD stopped the turn, so ' : ''}the final reply of the reading turn does not contain ${token || 'the last chunk’s last line'}`, last ? `last assistant text row:${last.i}: ${assistantTextOf(last.r).slice(0, 160).replace(/\n/g, ' ')}` : 'no assistant text after the reading prompt')
   }
 
-  // CLAUDE.md and the skill after compaction
+  // CLAUDE.md and the skill after compaction. The engine's last compaction of the reading turn is usually the built-in summary
+  // (the per-turn fallback), so the driver types one /compact after the turn, a hook compaction at a turn end, and asks the
+  // two questions after it. Which compaction came before the questions decides what the answers prove.
+  const typedMark = ctx.marks.typed_compact?.[0] ?? null
+  const typedEntries = ev(ctx, 'compact.entry').filter((r) => matches(r, { trigger: /^(manual|plugin)$/, ownCompact: 'false', path: 'fork' }) && (typedMark === null || r.tsMs === null || r.tsMs >= typedMark - 1000))
+  const typedE = typedEntries[typedEntries.length - 1]
+  const typedR = typedE ? callLines(ctx, typedE.call, 'compact.return')[0] : undefined
+  const viaHook = !!typedR && typedR.f.kind === 'handoff'
+  if (!typedE) out.inconclusive(`${id}.hook-survival`, 'no typed /compact reached the hook after the reading turn, so CLAUDE.md and the skill were not tested after a hook compaction (the last compaction before the questions was the engine\'s, usually the built-in fallback); rerun', `entries: ${ev(ctx, 'compact.entry').map(brief).join(' | ') || 'none'}`)
+  else if (!viaHook) out.inconclusive(`${id}.hook-survival`, `the typed /compact did not return a handoff (${typedR ? `kind=${typedR.f.kind ?? '-'}` : 'no compact.return'}), so CLAUDE.md and the skill were not tested after a hook compaction; rerun`, `${L(typedE)}${typedR ? `, ${L(typedR)}` : ''}`)
+  else out.pass(`${id}.hook-survival`, 'the questions below follow a typed /compact that the hook answered with a handoff (kind=handoff)', `${L(typedE)}, ${L(typedR)}`)
+  const afterWhat = viaHook ? 'after the hook\'s own compaction' : 'after compaction (not shown to be a hook compaction)'
   const cm = answerAfterPrompt(tr, 'What is the CLAUDE.md codeword', 'CLAUDEMD-OTTER-5521')
-  if (cm.answer) out.pass(`${id}.claudemd`, 'the answer after compaction contains CLAUDEMD-OTTER-5521', `prompt row:${cm.prompt.i}, answer row:${cm.answer.i}`)
-  else out.fail(`${id}.claudemd`, `${thrash ? 'HOST THRASH GUARD stopped the session (its message is the only reply), so ' : ''}the CLAUDE.md codeword CLAUDEMD-OTTER-5521 is not in the answer after compaction`, cm.prompt ? `no assistant text with it after prompt row:${cm.prompt.i}` : 'the question is not in the transcript')
+  if (cm.answer) out.pass(`${id}.claudemd`, `the answer ${afterWhat} contains CLAUDEMD-OTTER-5521`, `prompt row:${cm.prompt.i}, answer row:${cm.answer.i}`)
+  else out.fail(`${id}.claudemd`, `${thrash ? 'HOST THRASH GUARD stopped the session (its message is the only reply), so ' : ''}the CLAUDE.md codeword CLAUDEMD-OTTER-5521 is not in the answer ${afterWhat}`, cm.prompt ? `no assistant text with it after prompt row:${cm.prompt.i}` : 'the question is not in the transcript')
   const sk = tr.rows.find((x) => isUserMsg(x.r) && rowText(x.r).trim().startsWith('What is the skill codeword'))
-  if (!sk) out.info(`${id}.skill`, 'the skill question is not in the transcript')
+  if (!sk) out.inconclusive(`${id}.skill`, 'the skill question is not in the transcript, so skill survival was not tested; rerun')
   else {
     const a = tr.rows.find((x) => x.i > sk.i && isAssistantText(x.r))
     const text = a ? assistantTextOf(a.r).replace(/\s+/g, ' ').slice(0, 220) : '(no answer)'
-    out.info(`${id}.skill`, `the skill codeword after compaction: ${a && assistantTextOf(a.r).includes('SKILL-CODEWORD-KESTREL-8830') ? 'REMEMBERED (SKILL-CODEWORD-KESTREL-8830 in the answer)' : 'NOT in the answer'}: "${text}"`, `prompt row:${sk.i}${a ? `, answer row:${a.i}` : ''}`)
+    const kept = !!a && assistantTextOf(a.r).includes('SKILL-CODEWORD-KESTREL-8830')
+    // Whether a skill's text survives a hook compaction is an open question about what the host keeps, not a plugin promise: an answer
+    // that does not remember it is reported (INFO) and not graded.
+    const what = `the skill codeword ${afterWhat}: ${kept ? 'REMEMBERED (SKILL-CODEWORD-KESTREL-8830 in the answer)' : 'NOT in the answer'}: "${text}"`
+    if (kept) out.pass(`${id}.skill`, what, `prompt row:${sk.i}, answer row:${a.i}`)
+    else out.info(`${id}.skill`, what, `prompt row:${sk.i}${a ? `, answer row:${a.i}` : ''}`)
   }
 }
 
@@ -1158,6 +1384,7 @@ export const CHECKS = {
   L1a: checkL1a,
   L1b: checkL1b,
   L1c: checkL1c,
+  L1d: checkL1d,
   L2a: checkL2a,
   L2b: checkL2b,
   L2c: checkL2c,
@@ -1192,15 +1419,14 @@ async function main() {
   const [testId, runDir] = process.argv.slice(2)
   if (!testId || !runDir) {
     console.error('usage: bun check.mjs <test-id> <run-dir>   (test ids: ' + Object.keys(CHECKS).join(' ') + ')')
-    process.exit(2)
+    process.exit(64)
   }
   const ctx = loadRun(runDir)
   const results = await runChecks(testId, ctx)
   for (const r of results) console.log(formatResult(r))
-  const fails = results.filter((r) => r.status === 'FAIL').length
-  const passes = results.filter((r) => r.status === 'PASS').length
-  console.log(`${fails === 0 ? 'RESULT PASS' : 'RESULT FAIL'} ${testId}: ${passes} pass, ${fails} fail, ${results.length - passes - fails} info`)
-  process.exit(fails > 0 ? 1 : 0)
+  const sum = summarize(testId, results)
+  console.log(sum.line)
+  process.exit(sum.exitCode)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) await main()

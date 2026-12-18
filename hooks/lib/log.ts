@@ -217,7 +217,7 @@ export function formatTriggerCheckEndLine(
 export function formatTriggerCommandLine(
   loadId: string,
   fields: {
-    result: 'ran' | 'refused' | 'no-compaction'
+    result: 'ran' | 'aborted' | 'refused' | 'no-compaction'
     failures: number
     detail?: string
   },

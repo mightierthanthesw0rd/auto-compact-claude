@@ -12,14 +12,16 @@
 #   d   AUTO_COMPACT_TEST_HANDOFF_TIMEOUT_MS=1500 (override with L3D_TIMEOUT_MS): our own handoff timeout
 #   e   Escape pressed during the handoff fork: no compaction, no fallback, and the session still answers
 # Env: PLUGIN_DIR (the plugin copy under test; default: the repo two folders above this one),
-#      MODEL (default haiku), L3D_TIMEOUT_MS, SPEND_CAP_STOP (default 8.50), BUN. One run takes 1-3 minutes.
+#      MODEL (default haiku), L3D_TIMEOUT_MS, SPEND_CAP_STOP (can only lower the 8.50 stop line), BUN. One run takes 1-3 minutes.
+#      Exit code: 0 = every run PASSed, 1 = a run FAILed (or the driver itself failed), 2 = INCONCLUSIVE (no FAIL, but a run did not
+#      exercise its target: rerun it; a run only counts as a pass at exit 0), 64 = bad usage, 130/143 = interrupted (cleaned up).
 # Results land in /private/tmp/ac-live-L3-<run>/ (steps.txt, facts.txt, debug.log, ac.txt, check.txt, panes, tick-*.txt).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/lib.sh"
 L3D_TIMEOUT_MS=${L3D_TIMEOUT_MS:-1500}
 
-usage() { sed -n '2,16p' "$0"; exit 2; }
+usage() { sed -n '2,18p' "$0"; exit 64; }
 [ $# -ge 1 ] || usage
 command -v tmux >/dev/null || { echo "tmux not found (brew install tmux)"; exit 1; }
 
@@ -124,13 +126,15 @@ l3e() (
 rc=0
 for which in $(if [ "$1" = all ]; then echo a b c c2 d e; else echo "$@"; fi); do
   case $which in
-    a) l3a || rc=1;;
-    b) l3b || rc=1;;
-    c) l3c || rc=1;;
-    c2) l3c2 || rc=1;;
-    d) l3d || rc=1;;
-    e) l3e || rc=1;;
+    a) l3a; r=$?;;
+    b) l3b; r=$?;;
+    c) l3c; r=$?;;
+    c2) l3c2; r=$?;;
+    d) l3d; r=$?;;
+    e) l3e; r=$?;;
     *) usage;;
   esac
+  rc=$(merge_rc "$rc" "$r")
+  [ "$r" -ge 130 ] && break   # interrupted: do not start the next sub-run
 done
 exit $rc
