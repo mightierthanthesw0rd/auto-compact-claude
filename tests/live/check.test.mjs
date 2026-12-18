@@ -141,7 +141,7 @@ function l1aPass(o = {}) {
     U(handoffText(), 30.6),
     U('Reply with exactly: TYPED-DURING-HOOK-OK', 21, { origin: { kind: 'human' } }),
     A('TYPED-DURING-HOOK-OK', 32),
-    U('<agent-message>\nSUBAGENT-REPORT-9182\n</agent-message>', o.agentAt ?? 52, { origin: { kind: 'peer' } }),
+    U('Another Claude session sent a message:\n<agent-message from="a5e623c42e8e1b617">\n[Subagent hand-back] The report follows:\n  SUBAGENT-REPORT-9182\n</agent-message>', o.agentAt ?? 52, { origin: { kind: 'peer' } }),
     A('The subagent reported.', 53),
     U('What was the FINAL-REPLY codeword from before the compaction? Answer with just the codeword.', 60),
     A('PELICAN-3071', 62),

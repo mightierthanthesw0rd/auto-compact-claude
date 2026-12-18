@@ -727,7 +727,7 @@ async function checkL1a(ctx, out) {
 
   // the subagent's report
   const agentCode = 'SUBAGENT-REPORT-9182'
-  const withMsg = tr.rows.filter((x) => x.r.type !== 'api-request-blob' && x.r.type !== 'api-request' && /<agent-message>/.test(rowText(x.r)) && rowText(x.r).includes(agentCode))
+  const withMsg = tr.rows.filter((x) => x.r.type !== 'api-request-blob' && x.r.type !== 'api-request' && /<agent-message[\s>]/.test(rowText(x.r)) && rowText(x.r).includes(agentCode))
   const userRows = withMsg.filter((x) => isUserMsg(x.r))
   const E2 = good[0] ?? entries[0]
   const R2 = E2 ? callLines(ctx, E2.call, 'compact.return')[0] : undefined
