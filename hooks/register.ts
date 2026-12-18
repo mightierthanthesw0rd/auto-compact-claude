@@ -49,7 +49,7 @@ import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
 // this file, and every `$.env.get(...)` call to spell its env-var name as an inline
 // string literal. Keep all `$` helpers top-level here and keep pure logic in hooks/lib/.
 
-export const PLUGIN_VERSION = '0.3.0'
+export const PLUGIN_VERSION = '1.0.0'
 export const SAFETY_CHECK_TIMEOUT_MS = 30_000
 export const HANDOFF_TIMEOUT_MS = 240_000
 export const PAUSE_COMMAND = 'auto-compact:pause'

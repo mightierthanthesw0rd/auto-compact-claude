@@ -1,5 +1,7 @@
 # Skill audit
 
+> **Status (v1.0.0).** Superseded by the v1.0.0 redesign and kept as history. The handoff skill (`skills/handoff/SKILL.md`) was removed in v1.0.0: the handoff is now written by the fork prompt in `hooks/lib/prompts.ts`, and the ask-text file `hooks/lib/ask.ts` no longer exists either. The entries below record rulings about the v0.x skill only.
+
 Proposed changes to the handoff skill (`skills/handoff/SKILL.md`) and to the text the plugin sends (`hooks/lib/ask.ts`). Nothing here is applied. The author approves or rejects each entry; each approved entry is then applied as its own change, and `node tests/check-skill.mjs` is run after it.
 
 Line numbers refer to the two files at commit `4dc6004`. The skill is still identical to the recovered copy (`build/0_xfer_photos/handoff-SKILL.md`).
