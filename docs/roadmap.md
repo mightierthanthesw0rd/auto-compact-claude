@@ -61,3 +61,18 @@ The first step would be a live test of a refused compaction in Claude Code Deskt
 3. **Ask Claude Code for a result field** that keeps its own post-compaction attachments (for example a list such as `['invoked_skills', 'compact_file_reference']`). This would be the cleanest fix, but it is outside this project's control.
 
 **What would start the work.** Alden asked for it on 2026-12-18; it is the next candidate after v1.0.0 merges. The first step is a probe: invoke a skill, compact through the hook, and record how the skill text appears in `e.messages` (its shape and `handle`) and what Claude Code's built-in compaction puts in `invoked_skills`. Then a live test: a workflow skill is invoked, the session is compacted, and the next turn must follow a step that only the skill's text contains.
+
+## 3. Show and change the thresholds from inside Claude Code
+
+**The problem.** The person can't see the soft and hard thresholds without leaving the session. The values live in user settings (`pluginConfigs["auto-compact@auto-compact-claude"].options`; see the README's Options section), and the only place they show in effect is the `load` line in the debug log. Changing them means editing `settings.json` by hand or running `claude plugin configure` in a shell. Nothing in the session says how close the context is to either threshold until the countdown banner appears.
+
+**What is known.** The plugin has one command today, `/auto-compact:pause`, and it is handled entirely by the mod (`commands/pause.md` tells the model to do nothing), so a mod-handled command is a pattern that already works. **[read]** The plugin reads its options at load. Whether a value changed mid-session takes effect without a reload, and whether a mod can write its own options back to user settings, are not yet checked. **[unverified]**
+
+**What it would do.**
+1. **Show.** A command, for example `/auto-compact:thresholds`, replies with the values in effect (`softThreshold`, `hardThreshold`, and the related `countdownSeconds` and `loopGuardTokens`), the current context size and how far it is from each threshold, and whether each value came from settings or is the default.
+2. **Change.** The same command with arguments, for example `/auto-compact:thresholds soft=250000 hard=380000`, sets new values, and `/auto-compact:thresholds reset` puts them back to the defaults. It applies the same checks as the settings (a number of at least 1; a missing or out-of-range value falls back to its default) and says so when `hardThreshold` is at or below `softThreshold`, since every auto-compaction then skips the safety check.
+3. **Scope.** Open choice: a change could last for this session only (like a pause) or be saved to user settings so new sessions use it. Saving is more useful; a session-only change is simpler and cannot leave settings in a bad state.
+
+**Decided for now.** Nothing; requested by Alden on 2026-12-18.
+
+**What would start the work.** A short probe of the host's mod API: how a command passes arguments to the mod, whether the mod can read and write its own options, and whether a changed option reaches the running trigger without a reload. The answers decide the scope choice above.
