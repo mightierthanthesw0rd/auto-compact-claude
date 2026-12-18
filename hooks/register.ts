@@ -1,53 +1,139 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, FsStat, Register, SessionCompactResult, Timer } from 'claude-code'
+import type {
+  EngineInterface,
+  ModelForkResult,
+  Register,
+  SessionCompactInput,
+  SessionCompactResult,
+  SessionInfo,
+  SessionMessage,
+  Timer,
+} from 'claude-code'
 
-import { buildAsk, buildCompactInstructions, buildWake } from './lib/ask'
-import { PLUGIN_VERSION } from './lib/constants'
-import { formatAdapterLine, formatEventLine, formatLoadLine } from './lib/debug-line'
-import type { Config, Effect, Event, State } from './lib/reducer'
-import { first60, initialState, normalizeConfig, pausedLine, reduce } from './lib/reducer'
-import { keptAfterError, runEach } from './lib/run-each'
+import {
+  buildFallbackPointerMessage,
+  buildHandoffMessage,
+  buildHandoffPrompt,
+  extractTrailing,
+  isValidHandoff,
+  parseSafetyVerdict,
+  planRotation,
+  splitHandoffReply,
+} from './lib/handoff'
+import {
+  formatCompactEntryLine,
+  formatCompactFilesLine,
+  formatCompactForkLine,
+  formatCompactGatherLine,
+  formatCompactPrecomputeLine,
+  formatCompactReturnLine,
+  formatCompactUsageLine,
+  formatLoadLine,
+  formatTestOverrideLine,
+  formatTriggerCheckEndLine,
+  formatTriggerCheckStartLine,
+  formatTriggerCommandLine,
+  formatTriggerCountdownLine,
+  formatTriggerLoopGuardLine,
+  formatTriggerPauseLine,
+  formatTriggerResetLine,
+  formatTriggerStateLine,
+} from './lib/log'
+import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from './lib/prompts'
+import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from './lib/trigger'
+import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
 
-// The adapter: engine events in, reducer events out; reducer effects run through `$`.
-// Every decision on the mod's state is the reducer's; this file only translates.
-// The engine requires `$` to be passed only to functions declared at the top of this file,
-// so the helpers below are top-level and the module's variables hold the one machine.
+// Host adapter for the auto-compact plugin (v1.0.0 redesign).
+//
+// The host requires `$` to be passed only to functions declared at the top level of
+// this file, and every `$.env.get(...)` call to spell its env-var name as an inline
+// string literal. Keep all `$` helpers top-level here and keep pure logic in hooks/lib/.
+
+export const PLUGIN_VERSION = '1.0.0'
+export const SAFETY_CHECK_TIMEOUT_MS = 30_000
+export const HANDOFF_TIMEOUT_MS = 240_000
+export const COMPACT_LAUNCH_DELAY_MS = 1_000
+export const PAUSE_COMMAND = 'auto-compact:pause'
+
+const GIT_TIMEOUT_MS = 5_000
+const WRITING_BANNER = 'auto-compact: writing the handoff…'
 
 type Api = EngineInterface
-type CompactOutcome = Extract<Event, { type: 'compact.result' }>['result']
-
-const COMMANDS = { now: 'auto-compact:now', pause: 'auto-compact:pause' } as const
-// This plugin's name as the host stamps it on the plugin's own prompts (`origin.name`; docs/host-facts.md row 5).
-const PLUGIN_NAME = 'auto-compact'
-const HOLD_REASON = 'held by auto-compact until the compaction finishes'
-const MEMORY_PREFIX = '[auto-compact ▸ memory]'
+type CompactNext = (e: SessionCompactInput) => Promise<SessionCompactResult>
 
 const bannerAtom = atom({ plugin: 'auto-compact', key: 'banner' } as const, null)
-const noticesAtom = atom({ plugin: 'auto-compact', key: 'memoryNotices' } as const, [])
 
-let cfg: Config = normalizeConfig({})
-let current: State = initialState()
-let timers: Timer[] = []
-// The folder of the last verified handoff, for the pointer line in the compact instructions (R13).
-let handoffDir: string | null = null
-// False after a session.start that says no person is at the prompt (-p, SDK). Then a hook runs only while a surface is
-// attached (Claude Code Desktop); otherwise it passes through (docs/deviations.md entries 13 and 21).
-let interactive = true
-// Set while this plugin's /compact runs in a session that refuses `$.session.compact` (an SDK host such as Claude Code
-// Desktop: entry 21); the session.compact hook stores the engine's result in it.
-let viaCommand: { result?: SessionCompactResult } | null = null
-// Four hex characters, new on each load: every debug line carries it (design item 11).
+let cfg: TriggerConfig = normalizeConfig({})
 let loadId = '0000'
+let interactive = true
+let cwd = ''
+let perTurnCompactions = 0
+let compactCallSeq = 0
+let ownCompactActive = false
+let ownCompactSawCompaction = false
+let ownCompactAborted = false
+let triggerBannerText: string | null = null
 
-function dirname(path: string): string {
-  const cut = path.lastIndexOf('/')
-  if (cut > 0) return path.slice(0, cut)
-  return cut === 0 ? '/' : '.'
+let triggerState: TriggerState = createInitialState()
+let countdownTimer: Timer | null = null
+let countdownMeta: { seconds: number; gen: number; tokens: number } | null = null
+let compactDelayTimer: Timer | null = null
+let checkAbort: AbortController | null = null
+let checkTimer: Timer | null = null
+
+const joinPath = (dir: string, name: string): string => `${dir.replace(/\/+$/, '')}/${name}`
+
+const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+const formatTokens = (tokens: number): string =>
+  String(Math.round(tokens)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+
+const pausedLine = (state: TriggerState): string | null => {
+  if (!state.paused) return null
+  if (state.pauseReason === 'failures') {
+    return `auto-compact: paused after ${state.consecutiveFailures} compaction failures (/auto-compact:pause to resume)`
+  }
+  return 'auto-compact: paused (/auto-compact:pause to resume)'
 }
 
-// Whether someone can see the session: the REPL, or a run with a surface attached. Claude Code Desktop drives the
-// session through the SDK, so session.start says not interactive there, but the app attaches its surface; a plain -p
-// or SDK run has none (entry 21). Asked on each hook, since a surface attaches after start. Never throws.
+const getPluginRoot = (): string => {
+  try {
+    const metaUrl = (import.meta as { url?: unknown }).url
+    if (typeof metaUrl === 'string' && metaUrl !== '') {
+      return new URL('..', metaUrl).pathname.replace(/\/+$/, '') || '/'
+    }
+  } catch {
+    // Fall through to 'unknown'.
+  }
+  return 'unknown'
+}
+
+function debug($: Api, line: () => string): void {
+  try {
+    $.ui.log(line(), { to: 'debug' })
+  } catch {
+    // Debug logging must never break hook execution.
+  }
+}
+
+function safeToast($: Api, text: string): void {
+  try {
+    $.ui.toast(text)
+  } catch {
+    // Toasts are best-effort.
+  }
+}
+
+async function setBanner($: Api, text: string | null): Promise<void> {
+  try {
+    await update($, bannerAtom, () => text)
+  } catch {
+    // UI state updates are best-effort.
+  }
+}
+
+// Re-evaluated on every hook call (never cached): a headless session can attach a
+// surface later, and a detached surface can go away.
 async function active($: Api): Promise<boolean> {
   if (interactive) return true
   try {
@@ -57,584 +143,1014 @@ async function active($: Api): Promise<boolean> {
   }
 }
 
-// Never throws: it is also used outside a guard, and `String` throws on a null-prototype object.
-function message(err: unknown): string {
+async function safeSessionInfo($: Api): Promise<SessionInfo | null> {
   try {
-    return err instanceof Error ? err.message : String(err)
+    return await $.session.info()
   } catch {
-    return 'unprintable'
+    return null
   }
 }
 
-// One line to the host's debug log. A logging failure must never change behavior: swallowed, never `fail`.
-// The line is built inside the guard (review M3), so a formatter that throws cannot skip what follows.
-function debug($: Api, line: () => string): void {
-  try {
-    $.ui.log(line(), { to: 'debug' })
-  } catch {
-    // Nothing to do.
-  }
-}
+// --- Path 1: trigger effect runner -------------------------------------------------
 
-// Reduce, store the result, run its effects; returns the effects (the command hooks read `reply`).
-// `seen` gets the effects before any runs, so a caller learns them even if one then throws.
-// The band's paused line is drawn from the stored state (docs/deviations.md entry 23), which no atom write
-// follows, so a change to it asks the band to draw again.
-// Review M4: once an effect throws, the rest are skipped except a replay (submitUser) or a restore
-// after a Stop (restoreHeld, entry 24), whose texts the stored state no longer holds, and the wake
-// (submitWake, entry 22), whose flag the stored state has cleared; then the first error goes to the
-// caller's error path.
-async function dispatch($: Api, event: Event, seen?: (effects: Effect[]) => void): Promise<Effect[]> {
-  const before = current
-  const r = reduce(current, event, cfg)
-  current = r.state
-  debug($, () => formatEventLine(loadId, before, event, r.state, r.effects))
-  if (pausedLine(before) !== pausedLine(r.state)) {
+function cancelCountdownSilent(): void {
+  if (countdownTimer !== null) {
     try {
-      $.ui.invalidate('ui.render')
+      countdownTimer.cancel()
     } catch {
-      // A redraw is not essential: it must not skip this event's effects (a replay, a wake), as in debug().
+      // Ignore cancel errors.
     }
+    countdownTimer = null
   }
-  seen?.(r.effects)
-  await runEach(r.effects, effect => runEffect($, effect), keptAfterError)
-  return r.effects
+  countdownMeta = null
 }
 
-// Spec 8: an error is logged, then the reducer decides (toast, banner off, maybe pause). Never throws.
-async function fail($: Api, err: unknown): Promise<void> {
-  const text = message(err)
-  try {
-    $.ui.log(`auto-compact error: ${text}`)
-    await dispatch($, { type: 'handler.error', message: text })
-  } catch {
-    // Nothing more can be reported; a hook must not throw.
-  }
-}
-
-async function countdownDone($: Api): Promise<void> {
-  try {
-    await dispatch($, { type: 'countdown.done', nowMs: await $.clock.now() })
-  } catch (err) {
-    await fail($, err)
-  }
-}
-
-// A rejection (a turn is running) is logged and becomes `{ rejected: true, message }`; the reducer
-// retries at the next turn end, and the third in one run is a handler failure (R17).
-// An SDK host refuses `$.session.compact` ("compaction here runs inside a turn (a /compact prompt)"), so there the
-// plugin runs /compact itself, as if typed, and reads the outcome the session.compact hook saw (entry 21).
-// Rejects when the command is refused, or when it ran but no compaction of the main conversation was seen.
-async function compactViaCommand($: Api, instructions: string): Promise<SessionCompactResult> {
-  const run: { result?: SessionCompactResult } = {}
-  viaCommand = run
-  try {
-    const out = await $.command.run({ command: 'compact', args: instructions })
-    if (run.result === undefined) throw new Error(`/compact ran but did not compact: ${out.text ?? 'no output'}`)
-    return run.result
-  } finally {
-    viaCommand = null
-  }
-}
-
-async function compactNow($: Api): Promise<void> {
-  try {
-    // extended hold (docs/deviations.md)
-    await dispatch($, { type: 'compact.called' })
-    let result: CompactOutcome
-    try {
-      const instructions = buildCompactInstructions(handoffDir ?? undefined)
-      // The REPL compacts directly, as before; a session with no person at the prompt goes through /compact.
-      const out = interactive ? await $.session.compact({ instructions }) : await compactViaCommand($, instructions)
-      result =
-        typeof out.skip === 'string' ? { skip: out.skip } : { tokensBefore: out.tokensBefore, tokensAfter: out.tokensAfter }
-    } catch (err) {
-      const text = message(err)
-      result = { rejected: true, message: text }
-    }
+function cancelCountdownAndLog($: Api): void {
+  const meta = countdownMeta
+  cancelCountdownSilent()
+  if (meta !== null) {
     debug($, () =>
-      formatAdapterLine(
-        loadId,
-        'compact',
-        'rejected' in result
-          ? { result: 'rejected', before: null, after: null, why: result.message }
-          : 'skip' in result
-            ? { result: 'skip', before: null, after: null, why: result.skip }
-            : { result: 'done', before: result.tokensBefore, after: result.tokensAfter },
-      ),
-    )
-    await dispatch($, { type: 'compact.result', nowMs: await $.clock.now(), result })
-  } catch (err) {
-    await fail($, err)
-  }
-}
-
-// A rejected stat (a missing file) is not ok, not an error. The reducer decides whether the file was
-// written during this run from `mtimeMs` (docs/deviations.md entry 18); a stat without one sends none.
-async function verifyHandoff($: Api, path: string): Promise<void> {
-  let ok = false
-  let stat: FsStat | undefined
-  let statErr: unknown
-  try {
-    stat = await $.fs.stat(path)
-    ok = stat.kind === 'file' && stat.size > 0
-  } catch (err) {
-    statErr = err
-    ok = false
-  }
-  // One clock read, shared by the stat line's age and the dispatch.
-  const nowMs = await $.clock.now()
-  const fields =
-    stat === undefined ? { err: message(statErr) } : { ftype: stat.kind, size: stat.size, age: nowMs - stat.mtimeMs }
-  debug($, () => formatAdapterLine(loadId, 'stat', { path, ok, ...fields }))
-  const mtimeMs: unknown = stat?.mtimeMs
-  await dispatch($, {
-    type: 'handoff.check',
-    path,
-    ok,
-    nowMs,
-    ...(typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) ? { mtimeMs } : {}),
-  })
-}
-
-function submitAsk($: Api, effect: Extract<Effect, { type: 'submitAsk' }>): void {
-  const { type: _type, ...ask } = effect
-  const text = buildAsk({ ...ask, softThreshold: cfg.softThreshold, hardThreshold: cfg.hardThreshold })
-  // Not awaited: the ask's turn starts only once the session is idle. Deferred to a 0 ms timer of
-  // its own because the host refuses `prompt.submit` made inside a `command.run` hook. Not kept in
-  // `timers`: once the reducer has asked, the ask goes out, as an undeferred submit would.
-  $.clock.after(0, () => send($, 'ask', { text }))
-}
-
-// The held prompts' replay (decision 35): Alden's own words (asUser), sent the same way as the ask
-// (not awaited, deferred: a release can come from `command.run`, e.g. /auto-compact:pause).
-function submitUser($: Api, text: string): void {
-  $.clock.after(0, () => send($, 'replay', { text, asUser: true }))
-}
-
-// The wake after a run (docs/deviations.md entry 22): framed as this plugin's message, never asUser, so it carries
-// none of the user's authority. Sent the same way as the ask and the replay, after them when they go out together.
-// `id` names this wake to the reducer if the host refuses it (`wake.refused`); `missed` are the delivery lines it
-// lists (entry 25).
-function submitWake($: Api, id: number, missed: readonly string[]): void {
-  $.clock.after(0, () => send($, 'wake', { text: buildWake(missed) }, id))
-}
-
-// A wake that failed (the submit rejected): the session may sit idle with a message unhandled, so the person is told.
-function wakeNotSent($: Api, why: string): void {
-  try {
-    $.ui.toast(`Auto-compact: wake not sent: ${why}. A message that arrived during the handoff may still need handling.`)
-  } catch {
-    // The log line or the error path still reports it.
-  }
-}
-
-// A failed replay must not lose Alden's text (ruling R21): it is put back in the prompt box (appended
-// after any draft already there, or left alone if already present) and toasted with the outcome, before
-// the error path runs.
-// A refused submit resolves `{ drop: reason }` instead of rejecting (PromptSubmitResult, decision 53):
-// the ask's drop is the reducer's to settle (`ask.dropped`); a replay's drop is only reported, as a
-// rejection's toast is, but it is not a handler error (no state changes).
-// The wake (entry 22): a refusal is the reducer's (`wake.refused` with the wake's id), which keeps it for one retry
-// and gives up, with the toast and log line, on a second refusal. A rejection is a toast and then the error path,
-// with no retry. Neither changes the prompt box (nobody typed the wake).
-function send($: Api, what: 'ask' | 'replay' | 'wake', input: { text: string; asUser?: true }, wakeId = 0): void {
-  const notDelivered = async (): Promise<void> => {
-    const outcome = await putHeldInBox($, input.text)
-    const toast =
-      outcome === 'restored'
-        ? 'Held message not delivered; put back in the prompt box.'
-        : outcome === 'appended'
-          ? 'Held message not delivered; added to the prompt box after your text.'
-          : outcome === 'present'
-            ? 'Held message not delivered; already in the prompt box.'
-            : `Held message not delivered; could not restore: ${first60(input.text)}`
-    try {
-      $.ui.toast(toast)
-    } catch {
-      // The error path (or the log line) still reports it.
-    }
-  }
-  const failed = async (err: unknown): Promise<void> => {
-    debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'failed', why: message(err) }))
-    if (what === 'replay') await notDelivered()
-    if (what === 'wake') wakeNotSent($, message(err))
-    return fail($, err)
-  }
-  const refused = async (reason: string): Promise<void> => {
-    debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'refused', why: reason }))
-    try {
-      if (what === 'replay') {
-        await notDelivered()
-        $.ui.log(`auto-compact: held message not sent: ${reason}`)
-        return
-      }
-      if (what === 'wake') {
-        await dispatch($, { type: 'wake.refused', id: wakeId, reason })
-        return
-      }
-      await dispatch($, { type: 'ask.dropped', reason, nowMs: await $.clock.now() })
-    } catch (err) {
-      await fail($, err)
-    }
-  }
-  const started = async (): Promise<void> => {
-    debug($, () => formatAdapterLine(loadId, 'send', { what, result: 'started' }))
-    if (what !== 'wake') return
-    try {
-      // Entry 22: the episode is done; the reducer stops counting this wake as out or as a retry.
-      await dispatch($, { type: 'wake.sent', id: wakeId })
-    } catch (err) {
-      await fail($, err)
-    }
-  }
-  const settled = (out: { drop?: string | undefined }): Promise<void> =>
-    typeof out.drop === 'string' ? refused(out.drop) : started()
-  try {
-    $.prompt.submit(input).then(settled, failed)
-  } catch (err) {
-    void failed(err)
-  }
-}
-
-type RestoreOutcome = 'restored' | 'appended' | 'present' | 'failed'
-
-// Review M2, entry 24: never lose an undelivered or Stop-restored held message. An empty box gets it
-// directly (mode 'replace'); a box that already contains it is left alone so it is not doubled; a box
-// holding other text gets it appended after a blank line (mode 'append') so Alden's draft is never
-// replaced. Never throws: a failure is one log line, and message text stays out of debug and log lines.
-async function putHeldInBox($: Api, text: string): Promise<RestoreOutcome> {
-  let empty: boolean | undefined
-  let present: boolean | undefined
-  let filled: boolean | undefined
-  try {
-    const current = (await $.prompt.read()).text
-    empty = current === ''
-    if (empty) {
-      filled = (await $.prompt.fill({ text, mode: 'replace' })).isFilled
-    } else if (current.includes(text)) {
-      present = true
-    } else {
-      filled = (await $.prompt.fill({ text: '\n\n' + text, mode: 'append' })).isFilled
-    }
-    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, present, filled }))
-    if (present) return 'present'
-    if (filled === true) return empty ? 'restored' : 'appended'
-    return 'failed'
-  } catch (err) {
-    debug($, () => formatAdapterLine(loadId, 'box', { what: 'restore', empty, present, filled, err: message(err) }))
-    try {
-      $.ui.log(`auto-compact: held message not put back in the prompt box: ${message(err)}`)
-    } catch {
-      // Nothing more can be reported.
-    }
-    return 'failed'
-  }
-}
-
-// Entry 24: a blocked turn ended stopped (aborted) while a compaction was rejected, with prompts held:
-// after a Stop the host refuses even asUser submits ("the session was stopped and nobody has sent
-// input since"), so the held text goes back in the prompt box (appended after any draft already there,
-// or left alone if already present) instead of being sent, and one outcome-aware toast says what
-// happened. Never throws; message text stays out of the debug and log lines.
-async function restoreHeldAfterStop($: Api, text: string): Promise<void> {
-  const outcome = await putHeldInBox($, text)
-  const toast =
-    outcome === 'restored'
-      ? 'Auto-compact: not compacting (turn stopped); held message put back in the prompt box.'
-      : outcome === 'appended'
-        ? 'Auto-compact: not compacting (turn stopped); held message added to the prompt box after your text.'
-        : outcome === 'present'
-          ? 'Auto-compact: not compacting (turn stopped); held message is already in the prompt box.'
-          : `Auto-compact: not compacting (turn stopped); could not restore held message: ${first60(text)}`
-  try {
-    $.ui.toast(toast)
-  } catch {
-    // The debug and log lines still report it.
-  }
-}
-
-// Decision 38: a dropped prompt's text can stay in (or be put back into) the prompt box, and would
-// then go out twice. Once the drop has been processed, the box is emptied if it still holds exactly
-// the held text; anything else there is Alden's and is left alone. Deferred to a 0 ms timer so the
-// check runs after the hook has answered `{ drop }` (a fill inside the hook could be undone by the
-// engine putting the draft back), not awaited, and not kept in `timers` (no reducer state involved).
-function clearHeldLater($: Api, text: string): void {
-  $.clock.after(0, () => void clearHeld($, text))
-}
-
-// Cosmetic: a failure is one log line, never the error path; `isFilled: false` is ignored.
-async function clearHeld($: Api, text: string): Promise<void> {
-  let match: boolean | undefined
-  let filled: boolean | undefined
-  try {
-    const box = await $.prompt.read()
-    match = box.text === text
-    if (box.text === text) filled = (await $.prompt.fill({ text: '', mode: 'replace' })).isFilled
-    debug($, () => formatAdapterLine(loadId, 'box', { match, filled }))
-  } catch (err) {
-    debug($, () => formatAdapterLine(loadId, 'box', { match, filled, err: message(err) }))
-    try {
-      $.ui.log(`auto-compact: prompt box not emptied after a hold: ${message(err)}`)
-    } catch {
-      // Nothing more can be reported.
-    }
-  }
-}
-
-// Decision 35, extended hold (docs/deviations.md): the reducer decides whether a prompt is held (over the ask turn, or in the wait before the compact call); true when it was (the hook then drops it).
-// Entry 25: the delivery's origin goes to the reducer with the prompt, so a consumed delivery's line can name
-// its sender (a plugin's name, a channel's server); the engine attests the origin, the reducer never guesses it.
-async function screenPrompt(
-  $: Api,
-  e: { text: string; turnId?: string; origin: { kind: string; name?: string; server?: string }; command?: unknown; attachments?: readonly unknown[]; isMeta?: true },
-): Promise<boolean> {
-  let held = false
-  // Entry 25: an empty or whitespace-only name is a missing one, so it is left off the origin (describeDelivery
-  // then names the line by the generic wording, not by a bare `Plugin: "..."`).
-  const rawName = e.origin.kind === 'plugin' ? e.origin.name : e.origin.kind === 'channel' ? e.origin.server : undefined
-  const originName = rawName?.trim()
-  try {
-    await dispatch(
-      $,
-      {
-        type: 'prompt.submit',
-        text: e.text,
-        ...(e.turnId === undefined ? {} : { turnId: e.turnId }),
-        fromComposer: e.origin.kind === 'composer',
-        isCommand: e.command !== undefined,
-        hasAttachments: (e.attachments?.length ?? 0) > 0,
-        isMeta: e.isMeta === true,
-        // The wake after a run (entry 22): this plugin's own prompts (ask, replay, wake) are never a delivery.
-        fromSelf: e.origin.kind === 'plugin' && e.origin.name === PLUGIN_NAME,
-        origin: originName === undefined || originName === '' ? { kind: e.origin.kind } : { kind: e.origin.kind, name: originName },
-      },
-      effects => {
-        held = effects.some(x => x.type === 'holdPrompt')
-      },
-    )
-  } catch (err) {
-    await fail($, err)
-  }
-  return held
-}
-
-async function runEffect($: Api, effect: Effect): Promise<void> {
-  switch (effect.type) {
-    case 'banner':
-      await update($, bannerAtom, () => effect.text)
-      return
-    case 'memoryBand':
-      await update($, noticesAtom, () => effect.notices)
-      return
-    case 'startCountdown': {
-      const setid = loadId
-      debug($, () => formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'set', ms: effect.ms }))
-      timers.push(
-        $.clock.after(effect.ms, () => {
-          debug($, () => formatAdapterLine(loadId, 'timer', { what: 'countdown', at: 'fired', setid }))
-          void countdownDone($)
-        }),
-      )
-      return
-    }
-    case 'scheduleCompact': {
-      const setid = loadId
-      debug($, () => formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'set', ms: effect.delayMs }))
-      timers.push(
-        $.clock.after(effect.delayMs, () => {
-          debug($, () => formatAdapterLine(loadId, 'timer', { what: 'compact', at: 'fired', setid }))
-          void compactNow($)
-        }),
-      )
-      return
-    }
-    case 'cancelTimers':
-      for (const timer of timers) timer.cancel()
-      timers = []
-      return
-    case 'submitAsk':
-      submitAsk($, effect)
-      return
-    case 'verifyHandoff':
-      await verifyHandoff($, effect.path)
-      return
-    case 'rememberHandoff':
-      handoffDir = dirname(effect.path)
-      return
-    case 'toast':
-      $.ui.toast(effect.text)
-      return
-    case 'log':
-      $.ui.log(effect.text)
-      return
-    case 'memoryNotice': {
-      // The permanent record (spec 4.15): always both.
-      const text = `${MEMORY_PREFIX} ${effect.file}: ${effect.rule}`
-      $.ui.log(text)
-      $.ui.toast(text)
-      return
-    }
-    case 'submitUser':
-      submitUser($, effect.text)
-      return
-    case 'restoreHeld':
-      // Entry 24: after a Stop the host refuses even asUser submits, so the held text goes back in the
-      // prompt box. Awaited inline, so the box is filled before a later wake's 0 ms timer is set.
-      await restoreHeldAfterStop($, effect.text)
-      return
-    case 'submitWake':
-      submitWake($, effect.id, effect.missed)
-      return
-    case 'holdPrompt':
-    case 'reply':
-      return
-  }
-}
-
-function replyOf(effects: Effect[]): { text: string } {
-  const found = effects.find((x): x is Extract<Effect, { type: 'reply' }> => x.type === 'reply')
-  return { text: found?.text ?? '' }
-}
-
-async function runNow($: Api, args: string): Promise<{ text: string }> {
-  try {
-    const usage = await $.session.usage()
-    const focus = args.trim()
-    const effects = await dispatch($, {
-      type: 'command.now',
-      nowMs: await $.clock.now(),
-      tokens: usage.context.tokens,
-      ...(focus === '' ? {} : { focus }),
-    })
-    return replyOf(effects)
-  } catch (err) {
-    await fail($, err)
-    return { text: '' }
-  }
-}
-
-async function runPause($: Api): Promise<{ text: string }> {
-  try {
-    return replyOf(await dispatch($, { type: 'command.pause' }))
-  } catch (err) {
-    await fail($, err)
-    return { text: '' }
-  }
-}
-
-export const register: Register = (on, options) => {
-  cfg = normalizeConfig(options ?? {})
-  current = initialState()
-  timers = []
-  handoffDir = null
-  interactive = true
-  loadId = Math.random().toString(16).slice(2, 6).padEnd(4, '0')
-
-  // Fires before the first prompt, and again on each fresh load of the module.
-  // The load line is written here because `register` has no `$`; written in every session, interactive or not.
-  on('session.start', ($, e, next) => {
-    interactive = e.isInteractive
-    debug($, () => formatLoadLine(loadId, PLUGIN_VERSION, e.surface ?? undefined, cfg))
-    return next(e)
-  })
-
-  on('turn.complete', async ($, e, next) => {
-    if (!(await active($))) return next(e)
-    const answer: unknown = e.answer
-    debug($, () =>
-      formatAdapterLine(loadId, 'turn', {
-        reason: e.reason,
-        agent: e.agentId !== undefined,
-        type: typeof answer,
-        len: typeof answer === 'string' ? answer.length : null,
+      formatTriggerCountdownLine(loadId, {
+        action: 'cancel',
+        seconds: meta.seconds,
+        gen: meta.gen,
+        tokens: meta.tokens,
       }),
     )
+  }
+}
+
+function abortSafetyCheck(): void {
+  if (checkTimer !== null) {
+    try {
+      checkTimer.cancel()
+    } catch {
+      // Ignore cancel errors.
+    }
+    checkTimer = null
+  }
+  if (checkAbort !== null) {
+    try {
+      checkAbort.abort()
+    } catch {
+      // Ignore abort errors.
+    }
+    checkAbort = null
+  }
+}
+
+async function onCountdownDone($: Api, gen: number): Promise<void> {
+  try {
+    if (countdownMeta !== null && countdownMeta.gen === gen) {
+      const meta = countdownMeta
+      countdownTimer = null
+      countdownMeta = null
+      debug($, () =>
+        formatTriggerCountdownLine(loadId, {
+          action: 'done',
+          seconds: meta.seconds,
+          gen: meta.gen,
+          tokens: meta.tokens,
+        }),
+      )
+    }
+    const nowMs = await $.clock.now()
+    await dispatchTrigger($, { type: 'countdown.done', gen, nowMs })
+  } catch {
+    // Timer callbacks must not produce unhandled rejections.
+  }
+}
+
+async function runSafetyCheck($: Api, gen: number): Promise<void> {
+  abortSafetyCheck()
+  const startedMs = await $.clock.now().catch(() => 0)
+  try {
+    let timeoutMs = SAFETY_CHECK_TIMEOUT_MS
+    const rawTimeout = await $.env.get('AUTO_COMPACT_TEST_CHECK_TIMEOUT_MS')
+    if (rawTimeout !== undefined && rawTimeout !== '') {
+      const parsed = Number.parseInt(rawTimeout, 10)
+      if (Number.isFinite(parsed) && parsed > 0) {
+        timeoutMs = parsed
+        debug($, () =>
+          formatTestOverrideLine(loadId, 'AUTO_COMPACT_TEST_CHECK_TIMEOUT_MS', String(parsed)),
+        )
+      }
+    }
+
+    // Abort early if superseded while reading env.
+    if (triggerState.phase !== 'checking' || triggerState.checkGen !== gen) return
+
+    debug($, () => formatTriggerCheckStartLine(loadId, { gen, timeoutMs }))
+
+    const ac = new AbortController()
+    checkAbort = ac
+    let timedOut = false
+    const timer = $.clock.after(timeoutMs, () => {
+      timedOut = true
+      ac.abort()
+    })
+    checkTimer = timer
+
+    const forkStartedMs = await $.clock.now()
+    let forkResult: ModelForkResult
+    try {
+      // Never pass `effort` here: leaving effort unset preserves prompt-cache hits.
+      forkResult = await $.model.fork({ prompt: SAFETY_CHECK_PROMPT_TEMPLATE }, { signal: ac.signal })
+    } finally {
+      timer.cancel()
+      if (checkTimer === timer) checkTimer = null
+      if (checkAbort === ac) checkAbort = null
+    }
+    const elapsedMs = Math.max(0, (await $.clock.now()) - forkStartedMs)
+    const outputTokens = 'usage' in forkResult ? forkResult.usage.output_tokens : null
+
+    let outcome: 'safe' | 'not-now' | 'no-answer'
+    let reason: string
+    let raw: string | undefined
+
+    if (!forkResult.isAnswered) {
+      outcome = 'no-answer'
+      reason = forkResult.reason === 'aborted' && timedOut ? 'timeout' : forkResult.reason
+    } else {
+      const forceVerdict = await $.env.get('AUTO_COMPACT_TEST_FORCE_VERDICT')
+      if (forceVerdict === 'not-now') {
+        debug($, () => formatTestOverrideLine(loadId, 'AUTO_COMPACT_TEST_FORCE_VERDICT', forceVerdict))
+        outcome = 'not-now'
+        reason = 'forced by AUTO_COMPACT_TEST_FORCE_VERDICT'
+      } else {
+        const verdict = parseSafetyVerdict(forkResult.text)
+        if (verdict.kind === 'safe') {
+          outcome = 'safe'
+          reason = 'safe'
+        } else if (verdict.kind === 'not-now') {
+          outcome = 'not-now'
+          reason = verdict.reason
+        } else {
+          outcome = 'no-answer'
+          reason = 'unparseable'
+          raw = verdict.raw
+        }
+      }
+    }
+
+    debug($, () =>
+      formatTriggerCheckEndLine(loadId, {
+        gen,
+        result: outcome,
+        reason,
+        ms: elapsedMs,
+        outputTokens,
+        raw,
+      }),
+    )
+
+    const nowMs = await $.clock.now()
+    await dispatchTrigger($, { type: 'check.result', gen, outcome, reason, nowMs })
+  } catch (err) {
+    const nowMs = await $.clock.now().catch(() => startedMs)
+    const elapsedMs = Math.max(0, nowMs - startedMs)
+    const reason = `error: ${errMsg(err)}`
+    debug($, () =>
+      formatTriggerCheckEndLine(loadId, {
+        gen,
+        result: 'no-answer',
+        reason,
+        ms: elapsedMs,
+        outputTokens: null,
+      }),
+    )
+    await dispatchTrigger($, { type: 'check.result', gen, outcome: 'no-answer', reason, nowMs }).catch(
+      () => undefined,
+    )
+  }
+}
+
+function cancelCompactDelaySilent(): boolean {
+  if (compactDelayTimer !== null) {
+    try {
+      compactDelayTimer.cancel()
+    } catch {
+      // Ignore cancel errors.
+    }
+    compactDelayTimer = null
+    return true
+  }
+  return false
+}
+
+async function runCompactCommand($: Api): Promise<void> {
+  ownCompactActive = true
+  ownCompactSawCompaction = false
+  ownCompactAborted = false
+  let refused = false
+  let detail: string | undefined
+  try {
+    const out = await $.command.run({ command: 'compact' })
+    if (typeof out.exitCode === 'number' && out.exitCode !== 0) {
+      refused = true
+      detail = out.text?.trim() || `exitCode ${out.exitCode}`
+    } else if (!ownCompactSawCompaction) {
+      detail = out.text?.trim() || 'no compaction observed'
+    }
+  } catch (err) {
+    refused = true
+    detail = errMsg(err)
+  } finally {
+    ownCompactActive = false
+  }
+
+  const compacted = ownCompactSawCompaction
+  const aborted = ownCompactAborted
+  ownCompactSawCompaction = false
+  ownCompactAborted = false
+
+  if (compacted) {
+    debug($, () =>
+      formatTriggerCommandLine(loadId, {
+        result: 'ran',
+        failures: triggerState.consecutiveFailures,
+      }),
+    )
+    await dispatchTrigger($, { type: 'command.finished', compacted: true, refused: false })
+    return
+  }
+
+  if (aborted) {
+    await dispatchTrigger($, {
+      type: 'command.finished',
+      compacted: false,
+      refused: false,
+      aborted: true,
+      detail,
+    })
+    debug($, () =>
+      formatTriggerCommandLine(loadId, {
+        result: 'aborted',
+        failures: triggerState.consecutiveFailures,
+        detail,
+      }),
+    )
+    return
+  }
+
+  await dispatchTrigger($, { type: 'command.finished', compacted: false, refused, detail })
+  debug($, () =>
+    formatTriggerCommandLine(loadId, {
+      result: refused ? 'refused' : 'no-compaction',
+      failures: triggerState.consecutiveFailures,
+      detail,
+    }),
+  )
+}
+
+async function runTriggerEffect($: Api, effect: TriggerEffect): Promise<void> {
+  switch (effect.type) {
+    case 'startCountdown': {
+      cancelCountdownSilent()
+      countdownMeta = { seconds: effect.seconds, gen: effect.gen, tokens: effect.tokens }
+      debug($, () =>
+        formatTriggerCountdownLine(loadId, {
+          action: 'start',
+          seconds: effect.seconds,
+          gen: effect.gen,
+          tokens: effect.tokens,
+        }),
+      )
+      countdownTimer = $.clock.after(effect.seconds * 1000, () => {
+        void onCountdownDone($, effect.gen)
+      })
+      return
+    }
+    case 'cancelCountdown':
+      cancelCountdownAndLog($)
+      return
+    case 'startCheck':
+      void runSafetyCheck($, effect.gen)
+      return
+    case 'abortCheck':
+      abortSafetyCheck()
+      return
+    case 'runCompact':
+      // Always issue $.command.run from a timer after the current hook settles:
+      // the host rejects $.command.run while a turn-awaited hook (e.g. turn.complete)
+      // is still pending (host-facts row 10).
+      cancelCompactDelaySilent()
+      compactDelayTimer = $.clock.after(COMPACT_LAUNCH_DELAY_MS, () => {
+        compactDelayTimer = null
+        if (triggerState.phase !== 'compacting' || triggerState.paused) return
+        void runCompactCommand($)
+      })
+      return
+    case 'setBanner':
+      triggerBannerText = effect.text
+      await setBanner($, effect.text)
+      return
+    case 'toast':
+      safeToast($, effect.text)
+      return
+    case 'logState':
+      debug($, () =>
+        formatTriggerStateLine(loadId, {
+          from: effect.from,
+          to: effect.to,
+          event: effect.event,
+          tokens: effect.tokens,
+          backoff: effect.backoffTurns,
+        }),
+      )
+      return
+    case 'logLoopGuard':
+      debug($, () =>
+        formatTriggerLoopGuardLine(loadId, {
+          action: effect.action,
+          tokens: effect.tokens,
+          baseline: effect.baseline,
+          guard: effect.loopGuardTokens,
+        }),
+      )
+      return
+  }
+}
+
+async function dispatchTrigger($: Api, event: TriggerEvent): Promise<void> {
+  const prevPaused = triggerState.paused
+  const step = stepTrigger(triggerState, event, cfg)
+  triggerState = step.state
+  if (!prevPaused && triggerState.paused && triggerState.pauseReason === 'failures') {
+    debug($, () =>
+      formatTriggerPauseLine(loadId, {
+        action: 'self-paused',
+        failures: triggerState.consecutiveFailures,
+      }),
+    )
+  }
+  for (const effect of step.effects) {
+    await runTriggerEffect($, effect)
+  }
+}
+
+// --- Path 2: compaction handoff ----------------------------------------------------
+
+async function gatherGit($: Api, workdir: string): Promise<{ text: string; ok: boolean }> {
+  try {
+    const status =
+      workdir !== ''
+        ? await $.process.run(['git', 'status', '--short', '--branch'], {
+            cwd: workdir,
+            timeoutMs: GIT_TIMEOUT_MS,
+          })
+        : await $.process.run(['git', 'status', '--short', '--branch'], { timeoutMs: GIT_TIMEOUT_MS })
+    const log =
+      workdir !== ''
+        ? await $.process.run(['git', 'log', '-1', '--oneline'], { cwd: workdir, timeoutMs: GIT_TIMEOUT_MS })
+        : await $.process.run(['git', 'log', '-1', '--oneline'], { timeoutMs: GIT_TIMEOUT_MS })
+    if (status.exitCode === 0 && log.exitCode === 0) {
+      const parts = [status.stdout.trim(), log.stdout.trim()].filter((p) => p !== '')
+      return { text: parts.join('\n') || '(clean)', ok: true }
+    }
+    const detail = (status.exitCode !== 0 ? status.stderr : log.stderr).trim() || `exit ${status.exitCode}/${log.exitCode}`
+    return { text: `[unverified: git failed: ${detail}]`, ok: false }
+  } catch (err) {
+    return { text: `[unverified: git failed: ${errMsg(err)}]`, ok: false }
+  }
+}
+
+async function persistHandoffFiles(
+  $: Api,
+  callId: string,
+  handoffDir: string | null,
+  part1: string,
+  part2: string | null,
+  part2Usable: boolean,
+  rulesReadable: boolean,
+  rulesReadError: string | undefined,
+): Promise<{ handoffSaved: boolean; rulesSaved: boolean }> {
+  if (handoffDir === null) {
+    debug($, () =>
+      formatCompactFilesLine(loadId, callId, {
+        rotation: 'skipped',
+        handoff: 'skipped',
+        rules: 'skipped',
+      }),
+    )
+    return { handoffSaved: false, rulesSaved: false }
+  }
+
+  let rotation: 'ok' | 'skipped' | 'error' = 'skipped'
+  let handoff: 'ok' | 'skipped' | 'error' = 'skipped'
+  let rules: 'written' | 'kept' | 'skipped' | 'error' = rulesReadable ? 'kept' : 'error'
+  let ioError: string | undefined =
+    rulesReadError !== undefined ? `read rules: ${rulesReadError}` : undefined
+
+  try {
+    if (await $.fs.exists(handoffDir)) {
+      const entries = await $.fs.list(handoffDir)
+      const moves = planRotation(
+        handoffDir,
+        entries.map((entry) => entry.name),
+      )
+      for (const move of moves) {
+        await $.fs.rename(move.from, move.to)
+      }
+      rotation = 'ok'
+    }
+  } catch (err) {
+    rotation = 'error'
+    ioError = ioError === undefined ? `rotation: ${errMsg(err)}` : `${ioError}; rotation: ${errMsg(err)}`
+  }
+
+  if (rotation !== 'error') {
+    try {
+      await $.fs.write(joinPath(handoffDir, 'handoff.md'), part1)
+      handoff = 'ok'
+    } catch (err) {
+      handoff = 'error'
+      ioError = ioError === undefined ? `handoff: ${errMsg(err)}` : `${ioError}; handoff: ${errMsg(err)}`
+    }
+  }
+
+  if (rulesReadable && part2Usable && part2 !== null) {
+    try {
+      await $.fs.write(joinPath(handoffDir, 'session-rules.md'), part2)
+      rules = 'written'
+    } catch (err) {
+      rules = 'error'
+      ioError = ioError === undefined ? `rules: ${errMsg(err)}` : `${ioError}; rules: ${errMsg(err)}`
+    }
+  }
+
+  debug($, () =>
+    formatCompactFilesLine(loadId, callId, {
+      rotation,
+      handoff,
+      rules,
+      error: ioError,
+    }),
+  )
+  if (ioError !== undefined) {
+    safeToast($, 'auto-compact: handoff succeeded, but saving files failed')
+  }
+  return {
+    handoffSaved: handoff === 'ok',
+    rulesSaved: rulesReadable && rules !== 'error',
+  }
+}
+
+async function runFallback(
+  $: Api,
+  e: SessionCompactInput,
+  next: CompactNext,
+  callId: string,
+  reason: string,
+  knownInfo: SessionInfo | null,
+): Promise<SessionCompactResult> {
+  let res: SessionCompactResult
+  try {
+    res = await next(e)
+  } catch (err) {
+    debug($, () =>
+      formatCompactReturnLine(loadId, callId, {
+        kind: 'fallback',
+        messages: 0,
+        reason,
+        nextResult: 'rejected',
+        pointerAdded: false,
+      }),
+    )
+    throw err
+  }
+  if (typeof res.skip === 'string') {
+    debug($, () =>
+      formatCompactReturnLine(loadId, callId, {
+        kind: 'fallback',
+        messages: 0,
+        reason,
+        nextResult: 'skip',
+        pointerAdded: false,
+      }),
+    )
+    return res
+  }
+
+  const info = knownInfo ?? (await safeSessionInfo($))
+  const handoffDir = info?.scratchpadDir ? joinPath(info.scratchpadDir, 'auto-compact') : null
+  const transcriptPath = info?.transcriptPath ?? 'unknown'
+  let lastHandoffMtimeIso: string | null = null
+  if (handoffDir !== null) {
+    try {
+      const st = await $.fs.stat(joinPath(handoffDir, 'handoff.md'))
+      if (st.kind === 'file' && Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) {
+        lastHandoffMtimeIso = new Date(st.mtimeMs).toISOString()
+      }
+    } catch {
+      // No prior handoff on disk.
+    }
+  }
+
+  const pointerMsg: SessionMessage = buildFallbackPointerMessage({
+    reason,
+    handoffDir,
+    lastHandoffMtimeIso,
+    transcriptPath,
+  })
+  const messages: SessionMessage[] = [...res.messages, pointerMsg]
+  safeToast($, `auto-compact: handoff failed (${reason}); used built-in compaction`)
+  if (e.trigger === 'auto') perTurnCompactions += 1
+  if (ownCompactActive) ownCompactSawCompaction = true
+  cancelCompactDelaySilent()
+  await dispatchTrigger($, { type: 'compact.completed' })
+  debug($, () =>
+    formatCompactReturnLine(loadId, callId, {
+      kind: 'fallback',
+      messages: messages.length,
+      reason,
+      nextResult: 'compacted',
+      pointerAdded: true,
+    }),
+  )
+  return { ...res, messages }
+}
+
+async function handleSessionCompact(
+  $: Api,
+  e: SessionCompactInput,
+  next: CompactNext,
+): Promise<SessionCompactResult> {
+  compactCallSeq += 1
+  const callId = String(compactCallSeq)
+  const hasAgent = e.agentId !== undefined
+  const precompute = e.trigger === 'precompute'
+  const present = await active($)
+
+  if (hasAgent) {
+    debug($, () =>
+      formatCompactEntryLine(loadId, callId, {
+        trigger: e.trigger,
+        ownCompact: ownCompactActive,
+        hasAgent,
+        precompute,
+        present,
+        turnCount: perTurnCompactions,
+        path: 'agent-passthrough',
+      }),
+    )
+    return next(e)
+  }
+
+  if (e.trigger === 'precompute') {
+    debug($, () =>
+      formatCompactEntryLine(loadId, callId, {
+        trigger: e.trigger,
+        ownCompact: ownCompactActive,
+        hasAgent,
+        precompute,
+        present,
+        turnCount: perTurnCompactions,
+        path: 'precompute-skip',
+      }),
+    )
+    debug($, () => formatCompactPrecomputeLine(loadId, callId, 'skip'))
+    return { skip: 'precompute' }
+  }
+
+  if (!present) {
+    debug($, () =>
+      formatCompactEntryLine(loadId, callId, {
+        trigger: e.trigger,
+        ownCompact: ownCompactActive,
+        hasAgent,
+        precompute,
+        present,
+        turnCount: perTurnCompactions,
+        path: 'no-surface-passthrough',
+      }),
+    )
+    const res = await next(e)
+    if (typeof res.skip !== 'string') {
+      if (e.trigger === 'auto') perTurnCompactions += 1
+      if (ownCompactActive) ownCompactSawCompaction = true
+      cancelCompactDelaySilent()
+      await dispatchTrigger($, { type: 'compact.completed' })
+    }
+    return res
+  }
+
+  if (e.trigger === 'auto' && perTurnCompactions >= 1) {
+    debug($, () =>
+      formatCompactEntryLine(loadId, callId, {
+        trigger: e.trigger,
+        ownCompact: ownCompactActive,
+        hasAgent,
+        precompute,
+        present,
+        turnCount: perTurnCompactions,
+        path: 'loop-guard-fallback',
+      }),
+    )
+    return runFallback($, e, next, callId, 'mid-turn-loop-guard', null)
+  }
+
+  debug($, () =>
+    formatCompactEntryLine(loadId, callId, {
+      trigger: e.trigger,
+      ownCompact: ownCompactActive,
+      hasAgent,
+      precompute,
+      present,
+      turnCount: perTurnCompactions,
+      path: 'fork',
+    }),
+  )
+
+  const promptTrigger = e.trigger
+  let info: SessionInfo | null = null
+  let fallbackReason: string | null = null
+  await setBanner($, WRITING_BANNER)
+  try {
+    info = await safeSessionInfo($)
+    const handoffDir = info?.scratchpadDir ? joinPath(info.scratchpadDir, 'auto-compact') : null
+    const transcriptPath = info?.transcriptPath ?? 'unknown'
+
+    let tokensLabel = 'unknown'
     try {
       const usage = await $.session.usage()
-      await dispatch($, {
-        type: 'turn.complete',
-        nowMs: await $.clock.now(),
-        isMainAgent: e.agentId === undefined,
-        reason: e.reason,
-        tokens: usage.context.tokens,
-        answer: e.answer,
-      })
+      const tokens = usage.context.tokens
+      if (typeof tokens === 'number' && Number.isFinite(tokens)) {
+        tokensLabel = formatTokens(tokens)
+        debug($, () => formatCompactUsageLine(loadId, callId, { status: 'ok', tokens }))
+      } else {
+        debug($, () => formatCompactUsageLine(loadId, callId, { status: 'unavailable', tokens: null }))
+      }
     } catch (err) {
-      await fail($, err)
+      debug($, () =>
+        formatCompactUsageLine(loadId, callId, { status: 'error', tokens: null, error: errMsg(err) }),
+      )
     }
+
+    let existingRules = ''
+    let rulesReadable = true
+    let rulesReadError: string | undefined
+    if (handoffDir !== null) {
+      const rulesPath = joinPath(handoffDir, 'session-rules.md')
+      try {
+        if (await $.fs.exists(rulesPath)) {
+          existingRules = await $.fs.read(rulesPath)
+        }
+      } catch (err) {
+        rulesReadable = false
+        rulesReadError = errMsg(err)
+        existingRules = ''
+      }
+    }
+
+    const git = await gatherGit($, cwd)
+    const now = new Date(await $.clock.now()).toISOString()
+    const trailing = extractTrailing(e.messages)
+
+    debug($, () =>
+      formatCompactGatherLine(loadId, callId, {
+        hasScratchpad: handoffDir !== null,
+        rulesChars: existingRules.length,
+        git: git.ok ? 'ok' : 'failed',
+        unseenCount: trailing.unseenCount,
+        unseenChars: trailing.unseenChars,
+        unseenCut: trailing.unseenTruncated,
+        suffixCount: trailing.midTurnSuffix.length,
+        toolResultCount: trailing.toolResultCount,
+      }),
+    )
+
+    const prompt = buildHandoffPrompt(HANDOFF_PROMPT_TEMPLATE, {
+      now,
+      tokens: tokensLabel,
+      trigger: promptTrigger,
+      focus: e.instructions,
+      unseenText: trailing.unseenText,
+      unseenTruncated: trailing.unseenTruncated,
+      sessionRules: existingRules,
+      git: git.text,
+    })
+
+    let handoffTimeoutMs = HANDOFF_TIMEOUT_MS
+    const rawTimeout = await $.env.get('AUTO_COMPACT_TEST_HANDOFF_TIMEOUT_MS')
+    if (rawTimeout !== undefined && rawTimeout !== '') {
+      const parsed = Number.parseInt(rawTimeout, 10)
+      if (Number.isFinite(parsed) && parsed > 0) {
+        handoffTimeoutMs = parsed
+        debug($, () =>
+          formatTestOverrideLine(loadId, 'AUTO_COMPACT_TEST_HANDOFF_TIMEOUT_MS', String(parsed)),
+        )
+      }
+    }
+
+    const ac = new AbortController()
+    let timedOut = false
+    const timer = $.clock.after(handoffTimeoutMs, () => {
+      timedOut = true
+      ac.abort()
+    })
+    const startedMs = await $.clock.now()
+    let forkResult: ModelForkResult
+    try {
+      // Never pass `effort` here: leaving effort unset preserves prompt-cache hits.
+      forkResult = await $.model.fork({ prompt }, { signal: ac.signal })
+    } finally {
+      timer.cancel()
+    }
+    const elapsedMs = Math.max(0, (await $.clock.now()) - startedMs)
+
+    const externalAbort = !forkResult.isAnswered && forkResult.reason === 'aborted' && !timedOut
+    const forceReply = await $.env.get('AUTO_COMPACT_TEST_FORCE_REPLY')
+    if (!externalAbort && (forceReply === 'not-handoff' || forceReply === 'empty')) {
+      debug($, () => formatTestOverrideLine(loadId, 'AUTO_COMPACT_TEST_FORCE_REPLY', forceReply))
+      if (forkResult.isAnswered) {
+        if (forceReply === 'not-handoff') {
+          forkResult = { ...forkResult, text: 'not a handoff' }
+        } else {
+          forkResult = { isAnswered: false, reason: 'empty-reply', usage: forkResult.usage }
+        }
+      }
+    }
+
+    const outputTokens = 'usage' in forkResult ? forkResult.usage.output_tokens : null
+
+    if (externalAbort) {
+      if (ownCompactActive) ownCompactAborted = true
+      debug($, () =>
+        formatCompactForkLine(loadId, callId, {
+          ms: elapsedMs,
+          result: 'aborted',
+          abortBy: 'external',
+          replyChars: 0,
+          outputTokens,
+          delimiterFound: false,
+          part1Chars: 0,
+          part2Chars: 0,
+          part2Usable: false,
+          validHandoff: false,
+        }),
+      )
+      debug($, () =>
+        formatCompactReturnLine(loadId, callId, {
+          kind: 'skip-aborted',
+          messages: 0,
+          reason: 'external-abort',
+          nextResult: 'none',
+          pointerAdded: false,
+        }),
+      )
+      return { skip: 'aborted' }
+    }
+
+    if (!forkResult.isAnswered) {
+      const abortBy = forkResult.reason === 'aborted' && timedOut ? 'timer' : 'none'
+      const failReason = forkResult.reason === 'aborted' && timedOut ? 'handoff-timeout' : forkResult.reason
+      debug($, () =>
+        formatCompactForkLine(loadId, callId, {
+          ms: elapsedMs,
+          result: forkResult.reason,
+          abortBy,
+          replyChars: 0,
+          outputTokens,
+          delimiterFound: false,
+          part1Chars: 0,
+          part2Chars: 0,
+          part2Usable: false,
+          validHandoff: false,
+        }),
+      )
+      fallbackReason = failReason
+    } else {
+      const split = splitHandoffReply(forkResult.text)
+      const valid = isValidHandoff(split.part1)
+      debug($, () =>
+        formatCompactForkLine(loadId, callId, {
+          ms: elapsedMs,
+          result: 'answered',
+          abortBy: 'none',
+          replyChars: forkResult.text.length,
+          outputTokens,
+          delimiterFound: split.delimiterFound,
+          part1Chars: split.part1.length,
+          part2Chars: split.part2?.length ?? 0,
+          part2Usable: split.part2Usable,
+          validHandoff: valid,
+        }),
+      )
+
+      if (!valid) {
+        fallbackReason = 'invalid-handoff'
+      } else {
+        const persisted = await persistHandoffFiles(
+          $,
+          callId,
+          handoffDir,
+          split.part1,
+          split.part2,
+          split.part2Usable,
+          rulesReadable,
+          rulesReadError,
+        )
+
+        const finalRules =
+          rulesReadable && split.part2Usable && split.part2 !== null ? split.part2 : existingRules
+        const handoffMsg: SessionMessage = buildHandoffMessage({
+          now,
+          trigger: promptTrigger,
+          tokens: tokensLabel,
+          handoffText: split.part1,
+          sessionRulesText: finalRules,
+          paths: { handoffDir, transcriptPath },
+          handoffSaved: persisted.handoffSaved,
+          rulesSaved: persisted.rulesSaved,
+        })
+        const out: SessionMessage[] = [handoffMsg, ...trailing.midTurnSuffix]
+        if (e.trigger === 'auto') perTurnCompactions += 1
+        if (ownCompactActive) ownCompactSawCompaction = true
+        cancelCompactDelaySilent()
+        await dispatchTrigger($, { type: 'compact.completed' })
+        debug($, () =>
+          formatCompactReturnLine(loadId, callId, {
+            kind: 'handoff',
+            messages: out.length,
+            nextResult: 'none',
+            pointerAdded: false,
+          }),
+        )
+        return { messages: out }
+      }
+    }
+  } catch (err) {
+    fallbackReason = `error: ${errMsg(err)}`
+  } finally {
+    await setBanner($, triggerBannerText)
+  }
+
+  return await runFallback($, e, next, callId, fallbackReason ?? 'unknown', info)
+}
+
+// --- Registration ------------------------------------------------------------------
+
+export const register: Register = (on, options) => {
+  cancelCountdownSilent()
+  cancelCompactDelaySilent()
+  abortSafetyCheck()
+  cfg = normalizeConfig(options)
+  loadId = Math.random().toString(16).slice(2, 6).padEnd(4, '0')
+  interactive = true
+  cwd = ''
+  perTurnCompactions = 0
+  compactCallSeq = 0
+  ownCompactActive = false
+  ownCompactSawCompaction = false
+  ownCompactAborted = false
+  triggerBannerText = null
+  triggerState = createInitialState()
+
+  on('session.start', async ($, e, next) => {
+    interactive = e.isInteractive
+    cwd = e.cwd
+    if (triggerState.phase === 'idle') {
+      triggerBannerText = null
+      await setBanner($, null)
+    }
+    debug($, () =>
+      formatLoadLine(loadId, {
+        version: PLUGIN_VERSION,
+        root: getPluginRoot(),
+        surface: e.surface,
+        soft: cfg.softThreshold,
+        hard: cfg.hardThreshold,
+        retryTurns: cfg.retryTurns,
+        retryMinutes: cfg.retryMinutes,
+        countdownSeconds: cfg.countdownSeconds,
+        loopGuardTokens: cfg.loopGuardTokens,
+      }),
+    )
     return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      perTurnCompactions = 0
+      if (await active($)) {
+        try {
+          if (cancelCompactDelaySilent() && triggerState.phase === 'compacting') {
+            await dispatchTrigger($, {
+              type: 'command.finished',
+              compacted: false,
+              refused: false,
+              aborted: true,
+              detail: 'cancelled before launch by turn.start',
+            })
+          }
+          await dispatchTrigger($, { type: 'turn.start', isMainAgent: true })
+        } catch {
+          // Never break host turn.start.
+        }
+      }
+    }
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      perTurnCompactions = 0
+      if (await active($)) {
+        try {
+          let tokens: number | undefined
+          try {
+            const usage = await $.session.usage()
+            tokens = usage.context.tokens
+          } catch {
+            tokens = undefined
+          }
+          const nowMs = await $.clock.now()
+          await dispatchTrigger($, {
+            type: 'turn.complete',
+            isMainAgent: true,
+            tokens,
+            nowMs,
+          })
+        } catch {
+          // Never break host turn.complete.
+        }
+      }
+    }
+    return next(e)
+  })
+
+  on('session.compact', ($, e, next) => {
+    let nextCalled = false
+    const guardedNext: CompactNext = (input) => {
+      nextCalled = true
+      return next(input)
+    }
+    return handleSessionCompact($, e, guardedNext).catch((err) => {
+      if (nextCalled) throw err
+      nextCalled = true
+      return next(e)
+    })
+  })
+
+  on('command.run', { command: PAUSE_COMMAND }, async ($, e, next) => {
     if (!(await active($))) return next(e)
-    try {
-      await dispatch($, {
-        type: 'turn.start',
-        isMainAgent: e.agentId === undefined,
-        text: e.text,
-        turnId: e.turnId,
-        nowMs: await $.clock.now(),
+    const cancelledPendingCompact = cancelCompactDelaySilent()
+    await dispatchTrigger($, { type: 'pause.toggle' })
+    if (cancelledPendingCompact && triggerState.phase === 'compacting') {
+      await dispatchTrigger($, {
+        type: 'command.finished',
+        compacted: false,
+        refused: false,
+        aborted: true,
+        detail: 'cancelled before launch by pause.toggle',
       })
-    } catch (err) {
-      await fail($, err)
     }
-    return next(e)
-  })
-
-  // Decision 35, extended hold (docs/deviations.md): a prompt typed over the ask turn or in the wait before the compact call is held
-  // (dropped here, replayed when the run ends).
-  // Decision 38: the held text is then taken out of the prompt box if it is still there.
-  on('prompt.submit', async ($, e, next) => {
-    if (!(await active($))) return next(e)
-    if (await screenPrompt($, e)) {
-      clearHeldLater($, e.text)
-      return { drop: HOLD_REASON }
+    debug($, () =>
+      formatTriggerPauseLine(loadId, {
+        action: triggerState.paused ? 'paused' : 'resumed',
+        failures: triggerState.consecutiveFailures,
+      }),
+    )
+    return {
+      isTextDisplayOnly: true,
+      text: triggerState.paused ? 'Auto-compact paused' : 'Auto-compact resumed',
     }
-    return next(e)
-  })
-
-  // Observes a compaction of the main conversation while this plugin's /compact runs (compactViaCommand); changes nothing.
-  on('session.compact', async (_$, e, next) => {
-    const r = await next(e)
-    if (viaCommand !== null && e.agentId === undefined && e.trigger !== 'precompute') viaCommand.result = r
-    return r
   })
 
   on('session.end', async ($, e, next) => {
-    if (!(await active($))) return next(e)
     try {
-      // After a /clear or a resume the process goes on under another session: start fresh.
       if (e.reason === 'clear' || e.reason === 'resume') {
-        handoffDir = null
-        await dispatch($, { type: 'reset' })
+        const wasPaused = triggerState.paused
+        perTurnCompactions = 0
+        cancelCompactDelaySilent()
+        debug($, () => formatTriggerResetLine(loadId, { reason: e.reason, wasPaused }))
+        await dispatchTrigger($, { type: 'session.reset' })
+      } else if (e.reason === 'unload') {
+        const wasPaused = triggerState.paused
+        cancelCountdownAndLog($)
+        cancelCompactDelaySilent()
+        abortSafetyCheck()
+        triggerBannerText = null
+        await setBanner($, null)
+        debug($, () => formatTriggerResetLine(loadId, { reason: 'unload', wasPaused }))
       }
-    } catch (err) {
-      await fail($, err)
+    } catch {
+      // Never break host session.end.
     }
     return next(e)
   })
 
-  on('command.run', { command: COMMANDS.now }, async ($, e, next) => ((await active($)) ? runNow($, e.args) : next(e)))
-  on('command.run', { command: COMMANDS.pause }, async ($, e, next) => ((await active($)) ? runPause($) : next(e)))
-
-  // The band above the prompt: the banner, the paused line, then one row per memory notice (spec 4.15, route b).
-  // The paused line comes from the machine's state in this module, not from an atom: the host clears `$.state`
-  // on /clear while the pause, which lives here, goes on (docs/deviations.md entry 23). After a reload the
-  // machine starts afresh, so a pause and its line are gone together; the load draws the band again.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!(await active($))) return next(e)
     const banner = await read($, bannerAtom)
-    const notices = await read($, noticesAtom)
-    const paused = pausedLine(current)
-    if (e.props.hasSurvey || (banner === null && paused === null && notices.length === 0)) return next(e)
+    const paused = pausedLine(triggerState)
+    if (e.props.hasSurvey || (banner === null && paused === null)) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
     const rows: unknown[] = []
     if (banner !== null) rows.push(h(Text, { color: 'warning' }, banner))
     if (paused !== null) rows.push(h(Text, { color: 'warning' }, paused))
-    for (const n of notices) rows.push(h(Text, { color: 'success' }, `Memory written: ${n.file}: ${n.rule}`))
-    // The host types `h` as RenderNode | null | undefined; only an element tree is a valid render result.
     const band = h(Box, { flexDirection: 'column' }, ...rows)
     return band !== null && typeof band === 'object' ? band : next(e)
   })

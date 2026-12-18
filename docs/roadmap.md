@@ -1,5 +1,7 @@
 # Roadmap
 
+> **Status (v1.0.0).** Entry 1 is superseded by the v1.0.0 redesign and kept as history. The redesign removed the COMPACTING run, the held messages and the wakes this entry's problem was about: a refused compaction command is retried at the next main-agent turn end without a countdown, and three consecutive trigger failures self-pause with a toast. Claude Code's own mid-turn auto-compaction also goes through the plugin's hook and writes a handoff.
+
 Work the plugin may take on later. Each entry says what the problem is, what is known about it, what was decided for now, and what would start the work. Nothing here is a promise. An entry leaves this file when it is built (then it is recorded in `docs/deviations.md`) or dropped.
 
 ## 1. A compaction refused while nothing is running waits for the user

@@ -1,7 +1,7 @@
 {
   "name": "auto-compact",
-  "version": "0.3.0",
-  "description": "Writes a handoff and compacts the session automatically when the context grows past a threshold; after compaction Claude continues only work you already approved.",
+  "version": "1.0.0",
+  "description": "Writes a lean handoff inside compaction and triggers compaction automatically when the context grows past a threshold.",
   "author": {
     "name": "Alden Penn"
   },
@@ -10,37 +10,44 @@
     "softThreshold": {
       "type": "number",
       "title": "Soft threshold (tokens)",
-      "description": "Context size at which auto-compact asks Claude to write a handoff and compact. Claude may answer not now.",
+      "description": "Context size at which auto-compact runs a quick safety check and compacts if now is a good stopping point.",
       "default": 200000,
       "min": 1
     },
     "hardThreshold": {
       "type": "number",
       "title": "Hard threshold (tokens)",
-      "description": "Context size at which the ask is forced: Claude cannot answer not now, and any not-now backoff is skipped.",
+      "description": "Context size at which auto-compact compacts without running the safety check first, skipping any not-now backoff.",
       "default": 350000,
       "min": 1
     },
     "retryTurns": {
       "type": "number",
       "title": "Retry after (turns)",
-      "description": "After a not-now, ask again at this many turn ends, or after retryMinutes, whichever comes first.",
+      "description": "After a not-now safety check, check again after this many turn ends, or after retryMinutes, whichever comes first.",
       "default": 3,
       "min": 1
     },
     "retryMinutes": {
       "type": "number",
       "title": "Retry after (minutes)",
-      "description": "After a not-now, ask again at the first turn end this many minutes later, or after retryTurns, whichever comes first.",
+      "description": "After a not-now safety check, check again at the first turn end this many minutes later, or after retryTurns, whichever comes first.",
       "default": 5,
       "min": 1
     },
     "countdownSeconds": {
       "type": "number",
       "title": "Countdown (seconds)",
-      "description": "Seconds the countdown banner shows before Claude is asked to write a handoff. 0 skips the countdown.",
+      "description": "Seconds to wait after a turn ends before running the safety check (or compacting directly at hardThreshold). 0 skips the countdown.",
       "default": 20,
       "min": 0
+    },
+    "loopGuardTokens": {
+      "type": "number",
+      "title": "Loop guard (tokens)",
+      "description": "After a compaction, how much the context must grow before auto-compact triggers again. Stops it from compacting over and over when the context right after a compaction is already near a threshold.",
+      "default": 50000,
+      "min": 1
     }
   }
 }

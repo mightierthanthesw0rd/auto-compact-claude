@@ -1,5 +1,7 @@
 # Deviations
 
+> **Status.** Entries 1–25 record pre-redesign (v0.1.0–v0.3.0) rulings, kept for history and superseded by the v1.0.0 redesign — except entries 2 (the root layout), 13 and 21 taken together (the plugin does nothing where no surface is attached, and Claude Code Desktop runs the plugin, compacting through `/compact`), 17 (the default thresholds and countdown) and 20 (a go-ahead carries across a compaction), which still describe current v1.0.0 behavior. Entries 26 and after record v1.0.0 refinements against the approved redesign design doc.
+
 One entry per ruling where the sources disagree, or where this build departs from them. The order of the sources is in the design's "Which source wins": what build 2.1.332 does for anything about the host, then the recovered code, then the reference's prose, then the reference's case table (section 1.18). The reference is never edited.
 
 Each entry gives what the sources said, what was chosen, why, and who ruled. The first ten are the rulings in the approved design (item 16), made before the build started.
@@ -198,3 +200,35 @@ Each entry gives what the sources said, what was chosen, why, and who ruled. The
   - The excerpt is the first paragraph or line of the message; a message whose identifying part is deeper in its text may not be recognizable from its line.
   - Deduplication is by line: the same sender sending the same text twice is listed once (intended — the host has been seen delivering one report three times), but two deliveries that happen to produce the same line are listed once as well.
 - **Ruled by**: the author, 2026-12-16 (the wake lists each missed delivery with its sender and a short excerpt, up to 5 then a count). Amended after the PR 2 review, 2026-12-16: the earliest of the three wrapper tags decides the shape, and only when the attested origin fits it (and `<agent-message>` opens the text, apart from whitespace; `<task-id>` and `<summary>` are read only before `<result>`); the bundling claim replaced with the live probe's findings (`docs/host-facts.md` row 27); task summaries quoted like every other sender's; straight, curly and fullwidth double quotes normalized to single; empty or whitespace-only plugin or channel names treated as missing; linear-time parsing.
+
+## 26. Debug-log keys avoid the substring `token` (`loopGuard`, `ctx`, `out`)
+
+- **Sources/observed**: Claude Code 2.1.352's debug-log scrubber redacts any `key=value` whose key contains `token` (case-insensitive) to `[REDACTED]` (`docs/host-facts.md` row 32).
+- **Chosen**: emit `loopGuard`, `ctx`, and `out` in `hooks/lib/log.ts` (keeping the TypeScript parameter names and `plugin.json`'s `loopGuardTokens` setting unchanged), pinned by a unit test in `tests/log.test.ts` and updated in `tests/live/`. Verified live (zero `[REDACTED]` lines in L1a/L3a).
+- **Ruled by**: Alden, 2026-12-18.
+
+## 27. Log `compact.return` with `nextResult=rejected` before rethrowing when `next(e)` rejects
+
+- **Sources/observed**: in L3a (`/compact` immediately after `/clear`), `next(e)` rejected with `"Not enough messages to compact."` (`docs/host-facts.md` row 36), leaving no `compact.return` line in the debug log.
+- **Chosen**: catch the `next(e)` rejection in `runFallback` (`hooks/register.ts`), emit `compact.return kind=fallback messages=0 reason=<reason> nextResult=rejected pointerAdded=false`, and rethrow so the host surfaces the error normally. Covered by a unit test (`tests/register.test.ts`) and the live grader (`tests/live/check.mjs`).
+- **Ruled by**: Alden, 2026-12-18.
+
+## 28. Handoff fork prompt finalized as L5 round-2 winner `V3b`
+
+- **Sources/observed**: the L5 accuracy-first prompt experiment on Opus tested variants against one real mid-build session, cut at one point (row 15722); the round-2 winner `V3b` (adding a `Recent Setbacks` section alongside concise size/speed framing) scored `31.00/34` across 3 runs with zero fabrications, against `V3` (`28.00`), `V0` (`28.33`) and the v0.3.0 baseline (`30.50` across 2 runs). That is on par with v0.3.0 at about 30% of its cost, not a proven improvement: V3b was written after seeing this round's question key, so some gain on that key is built in, and the report names a fresh cut point with new questions as the fair test of whether it generalizes (`build/8_handoff_prompt_experiment/round2/REPORT.md`).
+- **Chosen**: adopt `V3b` verbatim as `HANDOFF_PROMPT_TEMPLATE` in `hooks/lib/prompts.ts`, verified live in `L1a` and `L6a`.
+- **Ruled by**: Alden, 2026-12-18.
+
+## 29. Escape on a plugin-started compaction is a plain cancel, not a failure
+
+- **Sources said**: Design §5's state table: a compaction the plugin triggered that was "refused, or the run ended with no compaction seen" returns to `idle` with a retry flag, and the third failure in a row toasts and self-pauses; §6.5 and §9 give the same retry-without-countdown rule. Read literally, pressing Escape during a plugin-started compaction returns `{ skip: 'aborted' }` with no compaction seen, so it would count as one of those failures: the next turn end at or above `softThreshold` would compact with no countdown and no safety check, and three Escapes would self-pause with a "compaction failures" toast.
+- **Chosen**: An external abort is a plain cancel, not a failure. The hook returns `{ skip: 'aborted' }`, and the adapter reports it to the trigger as `command.finished` with `aborted: true` (`runCompactCommand` in `hooks/register.ts`); the trigger then returns Path 1 to `idle` without incrementing the failure count, clearing any retry flag, and with no backoff and no toast (`hooks/lib/trigger.ts`). If the plugin started the compaction, the next main-agent turn end at or above `softThreshold` starts a normal countdown again; `/auto-compact:pause` stops it if unwanted.
+- **Why**: Alden's 2026-12-18 ruling (option b). Escape is the user saying "not now" — the same intent a NOT-NOW answer expresses — not a compaction failing. The §5 retry rule exists for commands the host refused or that compacted nothing; counting a user's cancel as a failure would retry at once with no countdown and self-pause after three presses, blaming "compaction failures" for something the user asked for.
+- **Ruled by**: Alden, 2026-12-18 (option b). Verified in the adapter tests (`tests/register.test.ts`, the I-2 cases) and the trigger tests (`tests/trigger.test.ts`).
+
+## 30. The mid-turn loop guard is scoped to engine auto-compactions
+
+- **Sources said**: Design §6.8 keeps a counter of main-conversation compactions that "goes up in `session.compact`", and from the second compaction within one turn the hook uses the fallback instead of a second fork — literally every compaction, whatever started it.
+- **Chosen**: Only engine `auto` compactions increment the counter and trip `mid-turn-loop-guard`: in `hooks/register.ts` the counter moves only when `e.trigger === 'auto'`, and the guard fires only for `e.trigger === 'auto'`. A typed `/compact` (trigger `manual`) always takes the fork path, so typing `/compact` back-to-back — for example, retrying with a new focus without an intervening turn — always writes a fresh handoff, while runaway automatic mid-turn compactions stay capped at one handoff per turn.
+- **Why**: Alden's 2026-12-18 ruling (option A). The guard exists for the risk §6.8 names — a small engine window compacting again and again within one turn — which only automatic compactions pose. A person typing `/compact` twice is asking for two handoffs; falling back on the second would replace the handoff with the built-in summary exactly when the user is trying to get a real one.
+- **Ruled by**: Alden, 2026-12-18 (option A).
