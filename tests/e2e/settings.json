@@ -1,1 +1,0 @@
-{ "enabledPlugins": { "auto-compact@auto-compact-claude": false }, "pluginConfigs": { "auto-compact@inline": { "options": { "softThreshold": 30000, "hardThreshold": 60000, "retryTurns": 3, "retryMinutes": 5, "countdownSeconds": 5 } } } }
