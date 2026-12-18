@@ -7,6 +7,7 @@ import type {
   SessionCompactResult,
   SessionInfo,
   SessionMessage,
+  Timer,
 } from 'claude-code'
 
 import {
@@ -15,6 +16,7 @@ import {
   buildHandoffPrompt,
   extractTrailing,
   isValidHandoff,
+  parseSafetyVerdict,
   planRotation,
   splitHandoffReply,
 } from './lib/handoff'
@@ -28,10 +30,18 @@ import {
   formatCompactUsageLine,
   formatLoadLine,
   formatTestOverrideLine,
+  formatTriggerCheckEndLine,
+  formatTriggerCheckStartLine,
+  formatTriggerCommandLine,
+  formatTriggerCountdownLine,
+  formatTriggerLoopGuardLine,
+  formatTriggerPauseLine,
+  formatTriggerResetLine,
+  formatTriggerStateLine,
 } from './lib/log'
-import { HANDOFF_PROMPT_TEMPLATE } from './lib/prompts'
-import type { TriggerConfig } from './lib/trigger'
-import { normalizeConfig } from './lib/trigger'
+import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from './lib/prompts'
+import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from './lib/trigger'
+import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
 
 // Host adapter for the auto-compact plugin (v1.0.0 redesign).
 //
@@ -61,12 +71,26 @@ let compactCallSeq = 0
 let ownCompactActive = false
 let ownCompactSawCompaction = false
 
+let triggerState: TriggerState = createInitialState()
+let countdownTimer: Timer | null = null
+let countdownMeta: { seconds: number; gen: number; tokens: number } | null = null
+let checkAbort: AbortController | null = null
+let checkTimer: Timer | null = null
+
 const joinPath = (dir: string, name: string): string => `${dir.replace(/\/+$/, '')}/${name}`
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
 const formatTokens = (tokens: number): string =>
   String(Math.round(tokens)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+
+const pausedLine = (state: TriggerState): string | null => {
+  if (!state.paused) return null
+  if (state.pauseReason === 'failures') {
+    return `auto-compact: paused after ${state.consecutiveFailures} compaction failures (/auto-compact:pause to resume)`
+  }
+  return 'auto-compact: paused (/auto-compact:pause to resume)'
+}
 
 const getPluginRoot = (): string => {
   try {
@@ -122,6 +146,303 @@ async function safeSessionInfo($: Api): Promise<SessionInfo | null> {
     return null
   }
 }
+
+// --- Path 1: trigger effect runner -------------------------------------------------
+
+function cancelCountdownSilent(): void {
+  if (countdownTimer !== null) {
+    try {
+      countdownTimer.cancel()
+    } catch {
+      // Ignore cancel errors.
+    }
+    countdownTimer = null
+  }
+  countdownMeta = null
+}
+
+function cancelCountdownAndLog($: Api): void {
+  const meta = countdownMeta
+  cancelCountdownSilent()
+  if (meta !== null) {
+    debug($, () =>
+      formatTriggerCountdownLine(loadId, {
+        action: 'cancel',
+        seconds: meta.seconds,
+        gen: meta.gen,
+        tokens: meta.tokens,
+      }),
+    )
+  }
+}
+
+function abortSafetyCheck(): void {
+  if (checkTimer !== null) {
+    try {
+      checkTimer.cancel()
+    } catch {
+      // Ignore cancel errors.
+    }
+    checkTimer = null
+  }
+  if (checkAbort !== null) {
+    try {
+      checkAbort.abort()
+    } catch {
+      // Ignore abort errors.
+    }
+    checkAbort = null
+  }
+}
+
+async function onCountdownDone($: Api, gen: number): Promise<void> {
+  try {
+    if (countdownMeta !== null && countdownMeta.gen === gen) {
+      const meta = countdownMeta
+      countdownTimer = null
+      countdownMeta = null
+      debug($, () =>
+        formatTriggerCountdownLine(loadId, {
+          action: 'done',
+          seconds: meta.seconds,
+          gen: meta.gen,
+          tokens: meta.tokens,
+        }),
+      )
+    }
+    const nowMs = await $.clock.now()
+    await dispatchTrigger($, { type: 'countdown.done', gen, nowMs })
+  } catch {
+    // Timer callbacks must not produce unhandled rejections.
+  }
+}
+
+async function runSafetyCheck($: Api, gen: number): Promise<void> {
+  abortSafetyCheck()
+  const startedMs = await $.clock.now().catch(() => 0)
+  try {
+    let timeoutMs = SAFETY_CHECK_TIMEOUT_MS
+    const rawTimeout = await $.env.get('AUTO_COMPACT_TEST_CHECK_TIMEOUT_MS')
+    if (rawTimeout !== undefined && rawTimeout !== '') {
+      const parsed = Number.parseInt(rawTimeout, 10)
+      if (Number.isFinite(parsed) && parsed > 0) {
+        timeoutMs = parsed
+        debug($, () =>
+          formatTestOverrideLine(loadId, 'AUTO_COMPACT_TEST_CHECK_TIMEOUT_MS', String(parsed)),
+        )
+      }
+    }
+
+    // Abort early if superseded while reading env.
+    if (triggerState.phase !== 'checking' || triggerState.checkGen !== gen) return
+
+    debug($, () => formatTriggerCheckStartLine(loadId, { gen, timeoutMs }))
+
+    const ac = new AbortController()
+    checkAbort = ac
+    let timedOut = false
+    const timer = $.clock.after(timeoutMs, () => {
+      timedOut = true
+      ac.abort()
+    })
+    checkTimer = timer
+
+    const forkStartedMs = await $.clock.now()
+    let forkResult: ModelForkResult
+    try {
+      // Never pass `effort` here: leaving effort unset preserves prompt-cache hits.
+      forkResult = await $.model.fork({ prompt: SAFETY_CHECK_PROMPT_TEMPLATE }, { signal: ac.signal })
+    } finally {
+      timer.cancel()
+      if (checkTimer === timer) checkTimer = null
+      if (checkAbort === ac) checkAbort = null
+    }
+    const elapsedMs = Math.max(0, (await $.clock.now()) - forkStartedMs)
+    const outputTokens = 'usage' in forkResult ? forkResult.usage.output_tokens : null
+
+    let outcome: 'safe' | 'not-now' | 'no-answer'
+    let reason: string
+    let raw: string | undefined
+
+    if (!forkResult.isAnswered) {
+      outcome = 'no-answer'
+      reason = forkResult.reason === 'aborted' && timedOut ? 'timeout' : forkResult.reason
+    } else {
+      const forceVerdict = await $.env.get('AUTO_COMPACT_TEST_FORCE_VERDICT')
+      if (forceVerdict === 'not-now') {
+        debug($, () => formatTestOverrideLine(loadId, 'AUTO_COMPACT_TEST_FORCE_VERDICT', forceVerdict))
+        outcome = 'not-now'
+        reason = 'forced by AUTO_COMPACT_TEST_FORCE_VERDICT'
+      } else {
+        const verdict = parseSafetyVerdict(forkResult.text)
+        if (verdict.kind === 'safe') {
+          outcome = 'safe'
+          reason = 'safe'
+        } else if (verdict.kind === 'not-now') {
+          outcome = 'not-now'
+          reason = verdict.reason
+        } else {
+          outcome = 'no-answer'
+          reason = 'unparseable'
+          raw = verdict.raw
+        }
+      }
+    }
+
+    debug($, () =>
+      formatTriggerCheckEndLine(loadId, {
+        gen,
+        result: outcome,
+        reason,
+        ms: elapsedMs,
+        outputTokens,
+        raw,
+      }),
+    )
+
+    const nowMs = await $.clock.now()
+    await dispatchTrigger($, { type: 'check.result', gen, outcome, reason, nowMs })
+  } catch (err) {
+    const nowMs = await $.clock.now().catch(() => startedMs)
+    const elapsedMs = Math.max(0, nowMs - startedMs)
+    const reason = `error: ${errMsg(err)}`
+    debug($, () =>
+      formatTriggerCheckEndLine(loadId, {
+        gen,
+        result: 'no-answer',
+        reason,
+        ms: elapsedMs,
+        outputTokens: null,
+      }),
+    )
+    await dispatchTrigger($, { type: 'check.result', gen, outcome: 'no-answer', reason, nowMs }).catch(
+      () => undefined,
+    )
+  }
+}
+
+async function runCompactCommand($: Api): Promise<void> {
+  ownCompactActive = true
+  ownCompactSawCompaction = false
+  let refused = false
+  let detail: string | undefined
+  try {
+    const out = await $.command.run({ command: 'compact' })
+    if (typeof out.exitCode === 'number' && out.exitCode !== 0) {
+      refused = true
+      detail = out.text?.trim() || `exitCode ${out.exitCode}`
+    } else if (!ownCompactSawCompaction) {
+      detail = out.text?.trim() || 'no compaction observed'
+    }
+  } catch (err) {
+    refused = true
+    detail = errMsg(err)
+  } finally {
+    ownCompactActive = false
+  }
+
+  const compacted = ownCompactSawCompaction
+  ownCompactSawCompaction = false
+
+  if (compacted) {
+    debug($, () =>
+      formatTriggerCommandLine(loadId, {
+        result: 'ran',
+        failures: triggerState.consecutiveFailures,
+      }),
+    )
+    await dispatchTrigger($, { type: 'command.finished', compacted: true, refused: false })
+    return
+  }
+
+  await dispatchTrigger($, { type: 'command.finished', compacted: false, refused, detail })
+  debug($, () =>
+    formatTriggerCommandLine(loadId, {
+      result: refused ? 'refused' : 'no-compaction',
+      failures: triggerState.consecutiveFailures,
+      detail,
+    }),
+  )
+}
+
+async function runTriggerEffect($: Api, effect: TriggerEffect): Promise<void> {
+  switch (effect.type) {
+    case 'startCountdown': {
+      cancelCountdownSilent()
+      countdownMeta = { seconds: effect.seconds, gen: effect.gen, tokens: effect.tokens }
+      debug($, () =>
+        formatTriggerCountdownLine(loadId, {
+          action: 'start',
+          seconds: effect.seconds,
+          gen: effect.gen,
+          tokens: effect.tokens,
+        }),
+      )
+      countdownTimer = $.clock.after(effect.seconds * 1000, () => {
+        void onCountdownDone($, effect.gen)
+      })
+      return
+    }
+    case 'cancelCountdown':
+      cancelCountdownAndLog($)
+      return
+    case 'startCheck':
+      void runSafetyCheck($, effect.gen)
+      return
+    case 'abortCheck':
+      abortSafetyCheck()
+      return
+    case 'runCompact':
+      void runCompactCommand($)
+      return
+    case 'setBanner':
+      await setBanner($, effect.text)
+      return
+    case 'toast':
+      safeToast($, effect.text)
+      return
+    case 'logState':
+      debug($, () =>
+        formatTriggerStateLine(loadId, {
+          from: effect.from,
+          to: effect.to,
+          event: effect.event,
+          tokens: effect.tokens,
+          backoff: effect.backoffTurns,
+        }),
+      )
+      return
+    case 'logLoopGuard':
+      debug($, () =>
+        formatTriggerLoopGuardLine(loadId, {
+          action: effect.action,
+          tokens: effect.tokens,
+          baseline: effect.baseline,
+          guard: effect.loopGuardTokens,
+        }),
+      )
+      return
+  }
+}
+
+async function dispatchTrigger($: Api, event: TriggerEvent): Promise<void> {
+  const prevPaused = triggerState.paused
+  const step = stepTrigger(triggerState, event, cfg)
+  triggerState = step.state
+  if (!prevPaused && triggerState.paused && triggerState.pauseReason === 'failures') {
+    debug($, () =>
+      formatTriggerPauseLine(loadId, {
+        action: 'self-paused',
+        failures: triggerState.consecutiveFailures,
+      }),
+    )
+  }
+  for (const effect of step.effects) {
+    await runTriggerEffect($, effect)
+  }
+}
+
+// --- Path 2: compaction handoff ----------------------------------------------------
 
 async function gatherGit($: Api, workdir: string): Promise<{ text: string; ok: boolean }> {
   try {
@@ -266,6 +587,7 @@ async function runFallback(
   safeToast($, `auto-compact: handoff failed (${reason}); used built-in compaction`)
   perTurnCompactions += 1
   if (ownCompactActive) ownCompactSawCompaction = true
+  await dispatchTrigger($, { type: 'compact.completed' })
   debug($, () =>
     formatCompactReturnLine(loadId, callId, {
       kind: 'fallback',
@@ -548,6 +870,7 @@ async function handleSessionCompact(
     const out: SessionMessage[] = [handoffMsg, ...trailing.midTurnSuffix]
     perTurnCompactions += 1
     if (ownCompactActive) ownCompactSawCompaction = true
+    await dispatchTrigger($, { type: 'compact.completed' })
     debug($, () =>
       formatCompactReturnLine(loadId, callId, {
         kind: 'handoff',
@@ -564,7 +887,11 @@ async function handleSessionCompact(
   }
 }
 
+// --- Registration ------------------------------------------------------------------
+
 export const register: Register = (on, options) => {
+  cancelCountdownSilent()
+  abortSafetyCheck()
   cfg = normalizeConfig(options)
   loadId = Math.random().toString(16).slice(2, 6).padEnd(4, '0')
   interactive = true
@@ -573,6 +900,7 @@ export const register: Register = (on, options) => {
   compactCallSeq = 0
   ownCompactActive = false
   ownCompactSawCompaction = false
+  triggerState = createInitialState()
 
   on('session.start', ($, e, next) => {
     interactive = e.isInteractive
@@ -593,25 +921,91 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('turn.start', (_$, e, next) => {
-    if (e.agentId === undefined) perTurnCompactions = 0
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      perTurnCompactions = 0
+      if (await active($)) {
+        try {
+          await dispatchTrigger($, { type: 'turn.start', isMainAgent: true })
+        } catch {
+          // Never break host turn.start.
+        }
+      }
+    }
     return next(e)
   })
 
-  on('turn.complete', (_$, e, next) => {
-    if (e.agentId === undefined) perTurnCompactions = 0
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      perTurnCompactions = 0
+      if (await active($)) {
+        try {
+          let tokens: number | undefined
+          try {
+            const usage = await $.session.usage()
+            tokens = usage.context.tokens
+          } catch {
+            tokens = undefined
+          }
+          const nowMs = await $.clock.now()
+          await dispatchTrigger($, {
+            type: 'turn.complete',
+            isMainAgent: true,
+            tokens,
+            nowMs,
+          })
+        } catch {
+          // Never break host turn.complete.
+        }
+      }
+    }
     return next(e)
   })
 
   on('session.compact', ($, e, next) => handleSessionCompact($, e, next).catch(() => next(e)))
 
+  on('command.run', { command: PAUSE_COMMAND }, async ($, e, next) => {
+    if (!(await active($))) return next(e)
+    await dispatchTrigger($, { type: 'pause.toggle' })
+    debug($, () =>
+      formatTriggerPauseLine(loadId, {
+        action: triggerState.paused ? 'paused' : 'resumed',
+        failures: triggerState.consecutiveFailures,
+      }),
+    )
+    return { isTextDisplayOnly: true, text: '' }
+  })
+
+  on('session.end', async ($, e, next) => {
+    try {
+      if (e.reason === 'clear' || e.reason === 'resume') {
+        const wasPaused = triggerState.paused
+        perTurnCompactions = 0
+        debug($, () => formatTriggerResetLine(loadId, { reason: e.reason, wasPaused }))
+        await dispatchTrigger($, { type: 'session.reset' })
+      } else if (e.reason === 'unload') {
+        const wasPaused = triggerState.paused
+        cancelCountdownAndLog($)
+        abortSafetyCheck()
+        debug($, () => formatTriggerResetLine(loadId, { reason: 'unload', wasPaused }))
+      }
+    } catch {
+      // Never break host session.end.
+    }
+    return next(e)
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!(await active($))) return next(e)
     const banner = await read($, bannerAtom)
-    if (e.props.hasSurvey || banner === null) return next(e)
+    const paused = pausedLine(triggerState)
+    if (e.props.hasSurvey || (banner === null && paused === null)) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
-    const band = h(Box, { flexDirection: 'column' }, h(Text, { color: 'warning' }, banner))
+    const rows: unknown[] = []
+    if (banner !== null) rows.push(h(Text, { color: 'warning' }, banner))
+    if (paused !== null) rows.push(h(Text, { color: 'warning' }, paused))
+    const band = h(Box, { flexDirection: 'column' }, ...rows)
     return band !== null && typeof band === 'object' ? band : next(e)
   })
 }

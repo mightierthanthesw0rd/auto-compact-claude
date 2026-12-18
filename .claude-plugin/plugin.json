@@ -41,6 +41,13 @@
       "description": "Seconds the countdown banner shows before Claude is asked to write a handoff. 0 skips the countdown.",
       "default": 20,
       "min": 0
+    },
+    "loopGuardTokens": {
+      "type": "number",
+      "title": "Loop guard (tokens)",
+      "description": "After a compaction, auto-compact waits until the conversation grows by at least this many tokens before triggering again.",
+      "default": 50000,
+      "min": 1
     }
   }
 }
