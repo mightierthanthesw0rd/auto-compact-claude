@@ -20,7 +20,7 @@ Every compaction of the main conversation writes a handoff, whatever started it:
 5. The plugin runs Claude Code's own `/compact`, which enters the plugin's `session.compact` hook. The hook forks the session to write the handoff, then replaces the conversation context with the handoff and the session rules. The built-in summarizer does not run. Mid-turn, the handoff is followed by the unanswered tool call and its tool results, verbatim, so the turn continues cleanly.
 6. The handoff is also saved to disk: `<session scratchpad>/auto-compact/handoff.md` and `session-rules.md`, with the previous snapshots rotated to `handoff.prev1.md`, `handoff.prev2.md` and `handoff.prev3.md`.
 
-Subagent compactions pass through untouched. So do headless runs with no screen attached (`claude -p` and SDK scripts): there the compaction runs with the built-in summarizer, because nobody would see the handoff. Claude Code Desktop attaches a screen, so the plugin runs there — though v1.0.0's plugin-run auto-trigger has not yet been live-tested on Desktop (live run L4 is pending).
+Subagent compactions pass through untouched. So do headless runs with no screen attached (`claude -p` and SDK scripts): there the compaction runs with the built-in summarizer, because nobody would see the handoff. Claude Code Desktop attaches a screen, so the plugin runs there; its auto-trigger was live-tested in the Desktop app on 2026-12-18.
 
 ## Safety nets
 
@@ -103,7 +103,7 @@ Two things to know about the log:
 - Field keys avoid the substring "token" (`loopGuard`, `ctx`, `out`): Claude Code's debug-log scrubber redacts any `key=value` whose key contains "token", so a key like `tokens=` would be lost to `[REDACTED]`.
 - Your prompt text is never logged: the log carries counts, names, durations and short verdicts only.
 
-The plugin should work in Claude Code Desktop too — v1.0.0's plugin-run auto-trigger has not yet been live-tested there (L4 pending) — but Desktop has no documented debug file and no documented way to turn the debug log on. Debug the plugin from the CLI (`claude --desktop` also accepts the `--debug` flags, untested here).
+The plugin works in Claude Code Desktop too (its auto-trigger was live-tested there on 2026-12-18), but Desktop has no documented debug file and no documented way to turn the debug log on. Debug the plugin from the CLI (`claude --desktop` also accepts the `--debug` flags, untested here).
 
 ## Turning it off for one repository
 
@@ -115,7 +115,7 @@ Run it from the repository. It overrides a user-level install: in that repositor
 
 ## Known limits
 
-- The plugin does nothing where no screen is attached (`claude -p` and SDK scripts): compactions there run with the built-in summarizer. It does run in Claude Code Desktop, which attaches a screen, though v1.0.0's plugin-run auto-trigger has not yet been live-tested there (L4 pending).
+- The plugin does nothing where no screen is attached (`claude -p` and SDK scripts): compactions there run with the built-in summarizer. It does run in Claude Code Desktop, which attaches a screen. In the Desktop live test, which ran with the countdown off, the only sign of the plugin's compaction was a `/compact` message the person didn't type: the plugin shows nothing after a compaction that works, and whether its countdown banner shows in Desktop is untested (roadmap entry 4).
 - The handoff fork has a 4-minute timeout; a handoff that takes longer falls back to the built-in summary, with a pointer message and a toast.
 - While paused, a typed `/compact` and the engine's own auto-compaction still compact and write handoffs: the pause stops only the plugin's trigger.
 - If saving the handoff files fails, the compaction still happens with the handoff inline; a toast says the files were not saved, and the inline `[auto-compact]` message marks any unsaved file as not updated rather than claiming it is on disk.

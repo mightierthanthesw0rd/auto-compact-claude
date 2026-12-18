@@ -49,7 +49,8 @@ The first step would be a live test of a refused compaction in Claude Code Deskt
 
 **Where the results are kept.** The other live-test results were deleted after PR #8 merged; L6a's were kept as the evidence for this entry (Alden, 2026-12-18):
 - The session transcript (durable): `~/.claude/projects/-private-tmp-ac-live-L6-a/7248a1e5-807b-473d-8ea2-b2b0bd80f843.jsonl`. Its folder also holds three other session files from the same run.
-- The run folder: `/private/tmp/ac-live-L6-a/`, with the plugin's log (`ac.txt`), the grader's verdict (`check.txt`), the handoff the fork wrote (`handoff.md`) and Claude Code's debug log (`debug.log`). macOS clears `/private/tmp` on restart, so this folder may already be gone; the transcript is the record that lasts.
+- The run folder: `/private/tmp/ac-live-L6-a/`, with the plugin's log (`ac.txt`), the grader's verdict (`check.txt`), the handoff the fork wrote (`handoff.md`) and Claude Code's debug log (`debug.log`). macOS clears `/private/tmp` on restart, so this folder may already be gone.
+- A lasting copy, on the maintainer's machine only: `build/9_live_test_evidence/L6a/` holds those four files and the run's four session transcripts. `build/` is excluded from git, so this copy is not in the repository: the transcripts carry personal settings.
 
 **What the host offers.** The hook's result (`SessionCompacted` in `index.d.ts`) has no field that asks Claude Code to re-attach these. It does say that a returned message that keeps the engine's `handle` "stands as the engine has it", so messages from the old transcript can be carried into the new context whole. **[types]**
 
@@ -76,3 +77,20 @@ The first step would be a live test of a refused compaction in Claude Code Deskt
 **Decided for now.** Nothing; requested by Alden on 2026-12-18.
 
 **What would start the work.** A short probe of the host's mod API: how a command passes arguments to the mod, whether the mod can read and write its own options, and whether a changed option reaches the running trigger without a reload. The answers decide the scope choice above.
+
+## 4. Say so on screen when auto-compact compacts, in the Desktop app
+
+**The problem.** When the plugin compacts a session in Claude Code Desktop, the person sees a `/compact` message they never typed, then the "Compacted session" line. Nothing says that auto-compact sent it, or why. A person who doesn't know the plugin is installed, or forgot, has no way to tell where the command came from (Alden, 2026-12-18).
+
+**What was seen.** Live run L4, 2026-12-18, Claude Code Desktop (2.1.353), Haiku, with the countdown off (`countdownSeconds` 0) and tiny thresholds. The plugin compacted after the first turn by itself: the turn ended at 23:09:37.5 and the `/compact` was queued about a second later. On screen there was a `/compact` message bubble and the "Compacted session · from 77.5K tokens" line, and nothing else. **[observed]** The transcript and screenshot are kept on the maintainer's machine in `build/9_live_test_evidence/L4-desktop/`.
+
+**What is known.**
+- The plugin shows a toast only when a handoff fails or falls back (`hooks/register.ts`); a compaction that works shows nothing of its own. **[read]**
+- In the CLI, a countdown banner shows before the compaction (README, "How it works", step 2). Whether that banner shows in the Desktop app is not tested: L4 ran with the countdown off. **[unverified]**
+- The command bubble is drawn by Desktop. Whether a plugin can label it, or start the compaction without one, is not known. **[unverified]**
+
+**What it would do.** After a compaction the plugin started, show a short notice, for example a toast `auto-compact: compacted at 312k tokens; handoff saved` that names the handoff file. The notice could cover every surface, not only Desktop. If Desktop does not draw the countdown banner, show the countdown there another way, for example as a toast.
+
+**Decided for now.** Nothing; requested by Alden on 2026-12-18.
+
+**What would start the work.** A Desktop run with the default countdown (20 s), to see whether the banner and toasts show there, and a look at the host's types for a way to label a command a plugin runs.
