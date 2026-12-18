@@ -161,6 +161,7 @@ interface Harness {
   toasts: string[]
   nextCalls: NextCall[]
   nextResult: unknown
+  nextError: Error | null
   surfaces: string[]
   usageTokens: number
   sessionInfo: { transcriptPath: string; scratchpadDir?: string } | null
@@ -190,6 +191,7 @@ function createHarness(): Harness {
     toasts: [],
     nextCalls: [],
     nextResult: { messages: [] },
+    nextError: null,
     surfaces: [],
     usageTokens: 210_000,
     sessionInfo: { transcriptPath: '/tmp/t/transcript.jsonl', scratchpadDir: SCRATCH },
@@ -329,6 +331,7 @@ function createHarness(): Harness {
     if (entry === undefined) throw new Error(`no hook registered for ${pattern}`)
     const next = async (nextE?: unknown): Promise<unknown> => {
       h.nextCalls.push({ pattern, e: nextE })
+      if (h.nextError !== null) throw h.nextError
       return h.nextResult
     }
     return await entry.hook(api, e, next)
@@ -570,6 +573,36 @@ describe('session.compact: failure paths', () => {
     const entryLines = linesWith(h, /event=compact\.entry /)
     expect(entryLines).toHaveLength(2)
     expect(entryLines[1]).toContain('turnCount=0 path=fork')
+  })
+
+  test('a fallback whose next(e) rejects logs nextResult=rejected and rethrows without side effects', async () => {
+    const h = createHarness()
+    h.forkImpl = async () => ({
+      isAnswered: false,
+      reason: 'nothing-to-fork',
+      usage: ZERO_USAGE,
+    })
+    h.register()
+    await startSession(h)
+    h.nextError = new Error('Not enough messages to compact.')
+
+    let caught: unknown = null
+    try {
+      await h.fireCompact({ trigger: 'manual', messages: [] })
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught instanceof Error).toBe(true)
+    expect((caught as Error).message).toBe('Not enough messages to compact.')
+    expect(h.toasts).toHaveLength(0)
+    expect(
+      linesWith(
+        h,
+        /event=compact\.return .*kind=fallback messages=0 reason=nothing-to-fork nextResult=rejected pointerAdded=false/,
+      ),
+    ).toHaveLength(1)
+    expect(linesWith(h, /event=trigger\.loop_guard/)).toHaveLength(0)
   })
 
   test('a precompute trigger skips without forking, calling next, or notifying Path 1', async () => {

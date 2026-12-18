@@ -19,23 +19,25 @@
 //   chars, after collapsing.
 // - User prompt text is never logged: callers pass counts, names, durations and short
 //   derived strings only, never message bodies.
+// - Field keys intentionally avoid the substring "token" (case-insensitive) because
+//   Claude Code's debug-log scrubber redacts any `key=value` whose key contains it.
 //
 // Events and fields (formatters in hooks/lib/log.ts):
 //
 // Path 1 (load-level, no callId):
 //   load                    event=load
 //                           version, root, surface, soft, hard, retryTurns,
-//                           retryMinutes, countdownSeconds, loopGuardTokens
+//                           retryMinutes, countdownSeconds, loopGuard
 //   test.override           event=test.override       env, value
 //   trigger.state           event=trigger.state       from, to, cause (the triggering
-//                           event name), tokens, backoff
-//   trigger.loop_guard      event=trigger.loop_guard  action (baseline|held), tokens,
+//                           event name), ctx, backoff
+//   trigger.loop_guard      event=trigger.loop_guard  action (baseline|held), ctx,
 //                           baseline, guard
 //   trigger.countdown       event=trigger.countdown   action (start|done|cancel), seconds,
-//                           gen, tokens
+//                           gen, ctx
 //   trigger.check.start     event=trigger.check.start gen, timeoutMs
 //   trigger.check.end       event=trigger.check.end   gen, result (safe|not-now|
-//                           no-answer), reason (<=200), ms, outputTokens, raw (<=200,
+//                           no-answer), reason (<=200), ms, out, raw (<=200,
 //                           only when the check produced one)
 //   trigger.command         event=trigger.command     result (ran|refused|no-compaction),
 //                           failures, detail (<=200, optional)
@@ -50,19 +52,19 @@
 //                           fork)
 //   compact.precompute      event=compact.precompute  action (skip)
 //   compact.usage           event=compact.usage       status (ok|unavailable|error),
-//                           tokens, error (<=200, optional)
+//                           ctx, error (<=200, optional)
 //   compact.gather          event=compact.gather      hasScratchpad, rulesChars, git
 //                           (ok|failed), unseenCount, unseenChars, unseenCut, suffixCount,
 //                           toolResultCount
 //   compact.fork            event=compact.fork        ms, result, abortBy (none|timer|
-//                           external), replyChars, outputTokens, delimiterFound,
+//                           external), replyChars, out, delimiterFound,
 //                           part1Chars, part2Chars, part2Usable, validHandoff
 //   compact.files           event=compact.files       rotation (ok|skipped|error), handoff
 //                           (ok|skipped|error), rules (written|kept|skipped|error),
 //                           error (<=200, optional)
 //   compact.return          event=compact.return      kind (handoff|fallback|skip-aborted),
 //                           messages, reason (<=200, optional), nextResult (compacted|
-//                           skip|none), pointerAdded
+//                           skip|rejected|none), pointerAdded
 //
 // Pure module: no host globals, no `$`, no imports (tests/log.test.ts).
 
@@ -119,7 +121,7 @@ export function formatLoadLine(
     ['retryTurns', fields.retryTurns],
     ['retryMinutes', fields.retryMinutes],
     ['countdownSeconds', fields.countdownSeconds],
-    ['loopGuardTokens', fields.loopGuardTokens],
+    ['loopGuard', fields.loopGuardTokens],
   ])
 }
 
@@ -144,7 +146,7 @@ export function formatTriggerStateLine(
     ['from', fields.from],
     ['to', fields.to],
     ['cause', fields.event],
-    ['tokens', fields.tokens],
+    ['ctx', fields.tokens],
     ['backoff', fields.backoff],
   ])
 }
@@ -160,7 +162,7 @@ export function formatTriggerLoopGuardLine(
 ): string {
   return join(loadId, 'trigger.loop_guard', null, [
     ['action', fields.action],
-    ['tokens', fields.tokens],
+    ['ctx', fields.tokens],
     ['baseline', fields.baseline],
     ['guard', fields.guard],
   ])
@@ -179,7 +181,7 @@ export function formatTriggerCountdownLine(
     ['action', fields.action],
     ['seconds', fields.seconds],
     ['gen', fields.gen],
-    ['tokens', fields.tokens],
+    ['ctx', fields.tokens],
   ])
 }
 
@@ -206,7 +208,7 @@ export function formatTriggerCheckEndLine(
     ['result', fields.result],
     ['reason', text(fields.reason)],
     ['ms', fields.ms],
-    ['outputTokens', fields.outputTokens],
+    ['out', fields.outputTokens],
   ]
   if (fields.raw !== undefined) pairs.push(['raw', text(fields.raw)])
   return join(loadId, 'trigger.check.end', null, pairs)
@@ -289,7 +291,7 @@ export function formatCompactUsageLine(
 ): string {
   const pairs: Pair[] = [
     ['status', fields.status],
-    ['tokens', fields.tokens],
+    ['ctx', fields.tokens],
   ]
   if (fields.error !== undefined) pairs.push(['error', text(fields.error)])
   return join(loadId, 'compact.usage', callId, pairs)
@@ -342,7 +344,7 @@ export function formatCompactForkLine(
     ['result', fields.result],
     ['abortBy', fields.abortBy],
     ['replyChars', fields.replyChars],
-    ['outputTokens', fields.outputTokens],
+    ['out', fields.outputTokens],
     ['delimiterFound', fields.delimiterFound],
     ['part1Chars', fields.part1Chars],
     ['part2Chars', fields.part2Chars],
@@ -377,7 +379,7 @@ export function formatCompactReturnLine(
     kind: 'handoff' | 'fallback' | 'skip-aborted'
     messages: number
     reason?: string
-    nextResult: 'compacted' | 'skip' | 'none'
+    nextResult: 'compacted' | 'skip' | 'rejected' | 'none'
     pointerAdded: boolean
   },
 ): string {

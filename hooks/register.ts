@@ -548,7 +548,21 @@ async function runFallback(
   reason: string,
   knownInfo: SessionInfo | null,
 ): Promise<SessionCompactResult> {
-  const res = await next(e)
+  let res: SessionCompactResult
+  try {
+    res = await next(e)
+  } catch (err) {
+    debug($, () =>
+      formatCompactReturnLine(loadId, callId, {
+        kind: 'fallback',
+        messages: 0,
+        reason,
+        nextResult: 'rejected',
+        pointerAdded: false,
+      }),
+    )
+    throw err
+  }
   if (typeof res.skip === 'string') {
     debug($, () =>
       formatCompactReturnLine(loadId, callId, {

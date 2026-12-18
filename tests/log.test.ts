@@ -226,10 +226,22 @@ describe('line shape (all 17 formatters)', () => {
       }
     }
   })
+
+  test('no formatter emits a key containing "token" (host debug-log scrubber redacts those)', () => {
+    for (const c of LINE_CASES) {
+      const keys = c.line
+        .replace(/^\[auto-compact\]\s+/, '')
+        .split(' ')
+        .map((pair) => pair.split('=')[0] ?? '')
+      for (const key of keys) {
+        expect(key.toLowerCase().includes('token')).toBe(false)
+      }
+    }
+  })
 })
 
 describe('formatLoadLine', () => {
-  test('includes version, root and every config threshold including loopGuardTokens', () => {
+  test('includes version, root and every config threshold including loopGuard', () => {
     const line = formatLoadLine(LOAD, {
       version: '1.0.0',
       root: '/tmp/ac-test/auto-compact',
@@ -249,7 +261,7 @@ describe('formatLoadLine', () => {
     expect(line).toContain('retryTurns=3')
     expect(line).toContain('retryMinutes=5')
     expect(line).toContain('countdownSeconds=5')
-    expect(line).toContain('loopGuardTokens=20000')
+    expect(line).toContain('loopGuard=20000')
   })
 
   test('a null surface never renders as "undefined"', () => {
