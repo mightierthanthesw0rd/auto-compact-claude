@@ -170,6 +170,36 @@ slash() { # slash <command>: a slash command needs a moment for the suggestion l
 }
 esc() { step "Escape"; $T send-keys -t $SES Escape; mark escape; }
 
+# The prompt line of a pane picture on stdin: the LAST line that starts with ❯ (earlier ones are history).
+prompt_line_of() { $G '^❯' | tail -1 | perl -pe 's/\xc2\xa0/ /g'; }   # the host writes a no-break space after ❯: made a plain space
+# Is the prompt line on stdin empty? A fresh session's empty box shows a grey hint (❯ Try "how do I ..."): that counts as empty.
+prompt_is_empty() {
+  local line; line=$(prompt_line_of)
+  [ -n "$line" ] || return 1       # no prompt line visible: do not guess
+  case "$line" in '❯ Try "'*) return 0;; esac
+  [ -z "$(printf '%s' "$line" | sed 's/^❯//' | tr -d '[:space:]')" ]
+}
+clear_input() { # clear_input [tries=4]: empty the input box and prove it from a pane capture; returns 1 if it would not clear
+  # After Escape on a running slash command the host puts the command back into the box (L3e: "/compact  <optional ...>"),
+  # and the next typein is then appended to it. Several ways to empty the line, tried one per attempt: Ctrl-U, Ctrl-A+Ctrl-K,
+  # Escape twice, Ctrl-C (last: on an empty box Ctrl-C starts the exit prompt, but it is only sent while text remains).
+  local tries=${1:-4} i keys
+  for i in $(seq 1 "$tries"); do
+    if $T capture-pane -p -t $SES 2>/dev/null | prompt_is_empty; then step "clear_input: prompt line is empty (attempt $i)"; return 0; fi
+    step "clear_input: prompt line holds: $($T capture-pane -p -t $SES 2>/dev/null | prompt_line_of | cut -c1-100)"
+    case $i in
+      1) keys="C-u";;
+      2) keys="C-a C-k";;
+      3) keys="Escape Escape";;
+      *) keys="C-c";;
+    esac
+    for k in $keys; do $T send-keys -t $SES "$k"; sleep 0.3; done
+    sleep 0.5
+  done
+  if $T capture-pane -p -t $SES 2>/dev/null | prompt_is_empty; then step "clear_input: prompt line is empty"; return 0; fi
+  step "clear_input: the prompt line would not clear after $tries attempts"; return 1
+}
+
 wait_idle() { # wait_idle [max seconds=120] [quiet seconds=4]: the pane shows no activity for a few seconds
   local max=${1:-120} need=${2:-4} quiet=0 i PN
   sleep 2
@@ -217,6 +247,17 @@ until_log_after() { # until_log_after <ERE> <line-no> [timeout s=60]: a match on
       LAST_MATCH_LINE=$((after + hit)); step "until_log_after: '$re' after line $after at line $LAST_MATCH_LINE"; return 0
     fi
     [ $SECONDS -ge $end ] && { step "until_log_after TIMEOUT (${max}s): '$re' after line $after"; return 1; }
+    sleep 0.2
+  done
+}
+
+until_log_or_pane() { # until_log_or_pane <log ERE> <pane ERE> [timeout s=60]: a log line OR the pane shows the text; says which ended it
+  local re=$1 pre=$2 max=${3:-60} end
+  end=$((SECONDS + max))
+  while :; do
+    if $G -aqE -- "$re" "$LOG" 2>/dev/null; then step "until_log_or_pane: log line '$re'"; return 0; fi
+    if $T capture-pane -p -t $SES 2>/dev/null | $G -qE -- "$pre"; then step "until_log_or_pane: pane shows '$pre'"; return 0; fi
+    [ $SECONDS -ge $end ] && { step "until_log_or_pane TIMEOUT (${max}s): log '$re' / pane '$pre'"; return 1; }
     sleep 0.2
   done
 }
@@ -293,9 +334,12 @@ start() { # start: spend guard, launch claude in tmux, wait for the plugin's loa
   local root version
   root=$(_loadfield root); version=$(_loadfield version)
   fact version "$version"; fact root "$root"; fact surface "$(_loadfield surface)"
-  for kv in soft:$CFG_SOFT hard:$CFG_HARD retryTurns:$CFG_RETRY_TURNS retryMinutes:$CFG_RETRY_MINUTES countdownSeconds:$CFG_COUNTDOWN loopGuardTokens:$CFG_LOOP_GUARD; do
+  for kv in soft:$CFG_SOFT hard:$CFG_HARD retryTurns:$CFG_RETRY_TURNS retryMinutes:$CFG_RETRY_MINUTES countdownSeconds:$CFG_COUNTDOWN loopGuard:$CFG_LOOP_GUARD; do
     local k=${kv%%:*} want=${kv#*:} got
     got=$(_loadfield "$k"); fact "opt_$k" "$got"
+    # The host's debug-log scrubber hides the value of any key with "token" in its name (seen 2026-12-18).
+    # Keep this guard as defense-in-depth so a scrubbed field is recorded rather than treated as a mismatch.
+    if [ "$got" = "[REDACTED]" ]; then fact "opt_${k}_hidden" "host scrubbed the value"; step "INFO: load line hides $k (host scrubber)"; continue; fi
     [ "$got" = "$want" ] || mism="$mism $k(want $want, got ${got:-missing})"
   done
   if [ "$(_norm_path "$root")" != "$(_norm_path "$PD")" ]; then
@@ -303,6 +347,17 @@ start() { # start: spend guard, launch claude in tmux, wait for the plugin's loa
   fi
   [ -z "$mism" ] || { abort_run "load line options differ from settings.json:$mism"; return 1; }
   step "loaded: version=$version root=$root options match settings.json"
+}
+
+# ---------------------------------------------------------------------------------------------
+# scratchpad lookup
+# ---------------------------------------------------------------------------------------------
+scratch_root_from_log() { # scratch_root_from_log <debug.log>: prints /private/tmp/claude-<uid>/s/<digits> when the log names exactly one, else nothing
+  local found n
+  found=$($G -aoE "/private/tmp/claude-$(id -u)/s/[0-9]+" "$1" 2>/dev/null | sort -u)
+  n=$(printf '%s\n' "$found" | $G -c . )
+  [ "$n" = 1 ] && printf '%s\n' "$found"
+  return 0
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -337,13 +392,24 @@ finish() { # finish: cost, stop tmux, collect the log extract + transcript + han
   if [ -n "$tr" ]; then
     sid=$(basename "$tr" .jsonl)
     fact transcript "$tr"; fact transcripts "$all"; fact session_id "$sid"
-    scr=/private/tmp/claude-$(id -u)/$mang/$sid/scratchpad/auto-compact
+    # Where is this session's scratchpad? Newer hosts use /private/tmp/claude-<uid>/s/<digits>/scratchpad; the debug log
+    # names that path (the plugin's $.fs.read/$.fs.write lines). Older hosts used .../<mangled folder>/<session>/scratchpad.
+    scr=""; local sroot
+    sroot=$(scratch_root_from_log "$LOG")
+    if [ -n "$sroot" ]; then
+      fact scratchpad_root "$sroot"; fact scratchpad_layout "s-digits (from debug.log)"
+      scr=$sroot/scratchpad/auto-compact
+    else
+      step "scratchpad: debug.log does not name exactly one /private/tmp/claude-<uid>/s/<digits> folder; trying the old layout"
+      scr=/private/tmp/claude-$(id -u)/$mang/$sid/scratchpad/auto-compact
+      fact scratchpad_layout "old (<mangled folder>/<session>)"
+    fi
     if [ -d "$scr" ]; then
       fact scratchpad_dir "$scr"; ls -la "$scr" > "$D/scratchpad-ls.txt" 2>&1
     else
-      step "scratchpad layout differs from /private/tmp/claude-<uid>/<folder>/<session>/scratchpad/auto-compact; searching"
+      step "scratchpad $scr is not there; searching the old layout under /private/tmp/claude-$(id -u)/$mang"
       scr=$(find /private/tmp/claude-$(id -u)/"$mang" -type d -path '*scratchpad/auto-compact' 2>/dev/null | head -1)
-      [ -n "$scr" ] && { fact scratchpad_dir "$scr"; ls -la "$scr" > "$D/scratchpad-ls.txt" 2>&1; }
+      [ -n "$scr" ] && { fact scratchpad_dir "$scr"; fact scratchpad_layout "old (found by search)"; ls -la "$scr" > "$D/scratchpad-ls.txt" 2>&1; }
     fi
     hand=""
     [ -n "$scr" ] && [ -f "$scr/handoff.md" ] && hand=$scr/handoff.md

@@ -68,7 +68,8 @@ l1c() (
   start || exit 1
   ask t1 "Reply with exactly: one" 90
   until_log 'event=trigger\.check\.end .*result=not-now' 1 90 || snap no-check
-  until_log 'event=trigger\.state .*to=idle .*backoff=1' 1 15 || snap no-backoff
+  # backoff= on trigger.state is the turns left: right after the NOT-NOW it equals retryTurns (5 here), not 1
+  until_log "event=trigger\\.state .*to=idle .*backoff=${CFG_RETRY_TURNS}( |\$)" 1 15 || snap no-backoff
   mark typed_compact
   slash "/compact"
   until_log 'event=compact\.return' 1 240

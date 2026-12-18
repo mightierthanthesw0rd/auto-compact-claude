@@ -70,6 +70,22 @@ plugin lines and compaction lines of the host log), `cost.txt`, `pane-*.txt` (na
 pane every 0.5 s, saved only when it changed, with times in `tick-index.txt`; this is how a transient toast or banner is
 caught), and a copy of `handoff.md`.
 
+What the grader expects from the host (learned in round 1, 2026-12-18):
+
+- A compaction resets Path 1 as `trigger.state ... cause=compact.completed` (not `trigger.reset`, which is only for
+  /clear, resume and unload). If the state was already idle, no state line is logged and the `trigger.loop_guard
+  action=baseline` line that follows is the visible sign.
+- `backoff=` on `trigger.state` is the turns left. Right after a NOT-NOW it equals `retryTurns` from the load line.
+- After `/clear`, `/compact` finds nothing to fork and the host itself refuses ("Not enough messages to compact."):
+  L3a expects that message, no boundary, no pointer, and no `compact.return` line.
+- After Escape on a running `/compact`, the host puts `/compact ` back in the input box; `clear_input` in `lib.sh` empties
+  it before the next message is typed.
+- The host stops a turn with "Autocompact is thrashing" if the context refills within 3 turns of the last compact, 3
+  times in a row. L6 is sized so compactions are 4 or more model requests apart (the header of `L6.sh` has the arithmetic;
+  `L6a.spacing` shows the real gaps).
+- This host version puts the session scratchpad at `/private/tmp/claude-<uid>/s/<digits>/scratchpad`; `finish` finds it
+  from the debug log and records `scratchpad_layout` in `facts.txt`.
+
 Always run the grader with `bun`, not `node`: it imports the plugin's own `hooks/lib/handoff.ts` to get the exact
 handoff and pointer message texts.
 

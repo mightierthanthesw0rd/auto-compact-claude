@@ -26,7 +26,9 @@ command -v tmux >/dev/null || { echo "tmux not found (brew install tmux)"; exit 
 # After a typed /compact: wait for the hook's lines if it is reached, else keep the pane for the report.
 after_compact() { # after_compact [entry wait s]
   if until_log 'event=compact\.entry' 1 "${1:-60}"; then
-    until_log 'event=compact\.return' 1 300
+    # The host may refuse the compaction ("Not enough messages to compact." after /clear, L3a); then the plugin logs no
+    # compact.return, so stop on that message too instead of waiting out the 300 s.
+    until_log_or_pane 'event=compact\.return' 'Not enough messages to compact\.' 300
   else
     snap no-hook-entry
   fi
@@ -108,7 +110,14 @@ l3e() (
     snap no-entry
   fi
   sleep 3; wait_idle 60; snap after-escape
-  mark session_check; ask t2 "Reply with exactly: STILL-WORKS-3E" 90
+  # After Escape the host puts "/compact " back into the input box; a typed message would be appended to it and run as a
+  # second compaction (round 1). Empty the box, and check from a pane capture that it is empty, before typing.
+  if clear_input; then
+    snap input-cleared
+    mark session_check; ask t2 "Reply with exactly: STILL-WORKS-3E" 90
+  else
+    snap input-not-cleared; fact t2_skipped "the input box would not clear after Escape; nothing was typed"
+  fi
   finish
 )
 

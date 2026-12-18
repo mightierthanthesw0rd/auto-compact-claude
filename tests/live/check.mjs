@@ -399,7 +399,7 @@ function commonChecks(ctx, out) {
     out.info('common.precompute', `compact.precompute call=${r.call} action=${r.f.action ?? '-'}; what followed: ${next.join(' | ') || 'nothing'}`, L(r))
   }
   for (const r of ev(ctx, 'compact.usage')) {
-    out.info('common.usage', `$.session.usage() inside the hook: status=${r.f.status ?? '-'} tokens=${r.f.tokens ?? '-'}${r.f.error ? ` error=${r.f.error}` : ''}`, `${L(r)} call=${r.call}`)
+    out.info('common.usage', `$.session.usage() inside the hook: status=${r.f.status ?? '-'} ctx=${r.f.ctx ?? '-'}${r.f.error ? ` error=${r.f.error}` : ''}`, `${L(r)} call=${r.call}`)
   }
   const seen = new Map()
   for (const r of ctx.records) {
@@ -464,7 +464,9 @@ function noBuiltInSummaryCheck(ctx, out, id, tr, B) {
 function answerAfterPrompt(tr, promptStart, token, notBefore = 0) {
   const p = tr.rows.find((x) => x.i > notBefore && isUserMsg(x.r) && rowText(x.r).trim().startsWith(promptStart))
   if (!p) return { prompt: null, answer: null }
-  const a = tr.rows.find((x) => x.i > p.i && isAssistantText(x.r) && assistantTextOf(x.r).includes(token))
+  // Compare letters and digits only: Haiku once answered CLAUDE-MD-OTTER-5521 for CLAUDEMD-OTTER-5521 (round 2 L6a).
+  const norm = (t) => t.toUpperCase().replace(/[^A-Z0-9]/g, '')
+  const a = tr.rows.find((x) => x.i > p.i && isAssistantText(x.r) && norm(assistantTextOf(x.r)).includes(norm(token)))
   return { prompt: p, answer: a ?? null }
 }
 
@@ -483,6 +485,67 @@ function toastSightings(ctx, re, afterMs = null) {
   return [...new Set(hits)]
 }
 const TOAST_RE = /no handoff|fell back|fallback|built-in summary/i
+
+// ---------------------------------------------------------------------------------------------
+// Path 1 reset after a compaction, and the backoff value
+// ---------------------------------------------------------------------------------------------
+/**
+ * Where Path 1 was reset by the compaction that began at `E` (a compact.entry record). A compaction does not log
+ * trigger.reset (that line is only for /clear, resume and unload: plan line 300); it reaches Path 1 as the
+ * compact.completed event (plan line 281), which the plugin logs as
+ *   event=trigger.state from=<phase> to=idle cause=compact.completed
+ * but only when the phase changed. When the state was already idle (L1c: the backoff had put it back to idle) that
+ * event logs no state line, and the only visible sign is the loop guard being armed: the next main turn end logs
+ * trigger.loop_guard action=baseline (nothing else arms the guard). Returns { r, how } or null.
+ *   how = 'state'      a trigger.state cause=compact.completed line
+ *       = 'loop_guard' no state line; the first loop_guard action=baseline after E stands in for it
+ */
+export function compactionReset(ctx, E) {
+  const st = ctx.records.find((r) => r.n > E.n && r.event === 'trigger.state' && r.f.cause === 'compact.completed' && r.f.to === 'idle')
+  if (st) return { r: st, how: 'state' }
+  const lg = ctx.records.find((r) => r.n > E.n && r.event === 'trigger.loop_guard' && r.f.action === 'baseline')
+  return lg ? { r: lg, how: 'loop_guard' } : null
+}
+
+const resetWhat = (x) =>
+  x.how === 'state'
+    ? 'trigger.state cause=compact.completed'
+    : 'trigger.loop_guard action=baseline (the state was already idle, so compact.completed logs no state line)'
+
+/**
+ * The retryTurns the run was configured with: the plugin's own load line first, then facts.txt (opt_retryTurns,
+ * written by lib.sh from the load line; retry_turns from older drivers). The backoff= field on trigger.state is the
+ * number of turns left, which equals retryTurns right after a NOT-NOW / no-answer.
+ */
+export function configuredRetryTurns(ctx) {
+  const load = ev(ctx, 'load')[0]
+  for (const v of [load?.f.retryTurns, ctx.facts.opt_retryTurns, ctx.facts.retry_turns]) {
+    const n = num(v)
+    if (Number.isInteger(n) && n >= 1) return n
+  }
+  return null
+}
+
+/** Is this trigger.state line's backoff= the configured retryTurns (or, when that is unknown, any count of 1 or more)? */
+function backoffMatches(ctx, r) {
+  const want = configuredRetryTurns(ctx)
+  const got = num(r.f.backoff)
+  if (want === null) return { ok: Number.isInteger(got) && got >= 1, want: null, got }
+  return { ok: got === want, want, got }
+}
+
+const retryTurnsText = (ctx) => {
+  const want = configuredRetryTurns(ctx)
+  return want === null ? 'retryTurns (unknown: no load-line value; any count of 1 or more)' : `retryTurns=${want}`
+}
+
+/** The checking→idle state line after a NOT-NOW / no-answer must carry backoff=<retryTurns> (turns left, not a 0/1 flag). */
+function backoffAfterCheck(ctx, out, id, st) {
+  const wantTxt = retryTurnsText(ctx)
+  if (!st) return out.fail(`${id}.backoff`, `expected trigger.state checking→idle with backoff equal to ${wantTxt}`, 'no checking→idle line near the check end')
+  if (backoffMatches(ctx, st).ok) out.pass(`${id}.backoff`, `trigger.state checking→idle with backoff=${st.f.backoff} (turns left, equal to ${wantTxt})`, brief(st))
+  else out.fail(`${id}.backoff`, `trigger.state checking→idle should carry backoff equal to ${wantTxt}`, brief(st))
+}
 
 // ---------------------------------------------------------------------------------------------
 // L1
@@ -526,13 +589,14 @@ async function checkL1a(ctx, out) {
       if (E.n < fork.n && fork.n < files.n && files.n < ret.n) out.pass(`${id}.order`, 'the hook lines come in order entry < fork < files < return', `${L(E)} < ${L(fork)} < ${L(files)} < ${L(ret)}`)
       else out.fail(`${id}.order`, 'the hook lines are out of order', `${L(E)}, ${L(fork)}, ${L(files)}, ${L(ret)}`)
     }
-    const reset = ctx.records.find((r) => r.event === 'trigger.reset' && r.n > E.n)
-    if (!reset) out.fail(`${id}.reset`, 'no trigger.reset after the compaction', `compact.entry at ${L(E)}`)
+    const rs = compactionReset(ctx, E)
+    if (!rs) out.fail(`${id}.reset`, 'Path 1 was not reset after the compaction (no trigger.state cause=compact.completed, no loop_guard baseline)', `compact.entry at ${L(E)}`)
     else {
-      out.pass(`${id}.reset`, 'trigger.reset follows the compaction', `${L(reset)} reason=${reset.f.reason ?? '-'}`)
-      if (ret && reset.n < ret.n) out.info(`${id}.reset-order`, `trigger.reset was logged before compact.return (${L(reset)} vs ${L(ret)}); the brief expected after, the design does not fix it`)
+      const reset = rs.r
+      out.pass(`${id}.reset`, `Path 1 was reset by the compaction: ${resetWhat(rs)}`, brief(reset))
+      if (ret && reset.n < ret.n) out.info(`${id}.reset-order`, `the reset was logged before compact.return (${L(reset)} vs ${L(ret)}); the plugin dispatches compact.completed just before it logs the return`)
       if (cmd && cmd.n < E.n) out.info(`${id}.command-order`, `trigger.command was logged before compact.entry (${L(cmd)} vs ${L(E)})`)
-      const base = ctx.records.find((r) => r.event === 'trigger.loop_guard' && r.n > reset.n && matches(r, { action: 'baseline' }))
+      const base = ctx.records.find((r) => r.event === 'trigger.loop_guard' && r.n >= reset.n && matches(r, { action: 'baseline' }))
       if (base) out.pass(`${id}.baseline`, 'the next main turn end records trigger.loop_guard action=baseline', brief(base))
       else out.fail(`${id}.baseline`, 'no trigger.loop_guard action=baseline after the reset', `loop_guard lines: ${ev(ctx, 'trigger.loop_guard').map(brief).join(' | ') || 'none'}`)
     }
@@ -640,17 +704,21 @@ function checkL1b(ctx, out) {
   if (!start) out.fail(`${id}.countdown`, 'no countdown had started before the typed /compact', 'no trigger.countdown action=start')
   else if (start.n > E.n) out.fail(`${id}.countdown`, 'the countdown started only after the compaction began', `${L(start)} vs ${L(E)}`)
   else out.pass(`${id}.countdown`, 'a countdown was running when /compact was typed', L(start))
-  const reset = ctx.records.find((r) => r.event === 'trigger.reset' && r.n > E.n)
-  if (!reset) return out.fail(`${id}.reset`, 'no trigger.reset after the typed compaction', `compact.entry at ${L(E)}`)
-  out.pass(`${id}.reset`, 'trigger.reset follows the typed compaction', `${L(reset)} reason=${reset.f.reason ?? '-'}`)
+  const rs = compactionReset(ctx, E)
+  if (!rs) return out.fail(`${id}.reset`, 'Path 1 was not reset after the typed compaction (no trigger.state cause=compact.completed, no loop_guard baseline)', `compact.entry at ${L(E)}`)
+  const reset = rs.r
+  out.pass(`${id}.reset`, `Path 1 was reset by the typed compaction: ${resetWhat(rs)}`, brief(reset))
   const cancel = ctx.records.find((r) => r.n > (start?.n ?? 0) && r.n <= reset.n && ((r.event === 'trigger.countdown' && r.f.action === 'cancel') || (r.event === 'trigger.state' && r.f.from === 'countdown' && r.f.to !== 'countdown')))
   if (cancel) out.pass(`${id}.left-countdown`, 'the countdown was cancelled / the state left countdown before or at the reset', brief(cancel))
   else out.fail(`${id}.left-countdown`, 'no countdown cancel or state change out of countdown before the reset', `lines between: ${ctx.records.filter((r) => r.n > (start?.n ?? 0) && r.n <= reset.n).map(brief).join(' | ') || 'none'}`)
   const checks = ev(ctx, 'trigger.check.start')
   if (checks.length === 0) out.pass(`${id}.no-check`, 'no trigger.check.start anywhere in the run (a stale 40 s timer did not fire)')
   else out.fail(`${id}.no-check`, 'a safety check started although the countdown was reset', checks.map(brief).join(' | '))
-  const last = ctx.records[ctx.records.length - 1]
-  if (last?.tsMs != null && reset.tsMs != null) out.info(`${id}.wait`, `the log runs ${((last.tsMs - reset.tsMs) / 1000).toFixed(0)} s past the reset (the driver waits 45 s; a 40 s timer would have fired)`)
+  // how long the run was watched after the reset: up to the last timestamped line of the whole debug log (host lines
+  // included), because the plugin itself logs nothing during the quiet wait
+  const stamps = ctx.logText.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/gm) ?? []
+  const lastMs = stamps.length ? Date.parse(stamps[stamps.length - 1]) : null
+  if (lastMs != null && reset.tsMs != null) out.info(`${id}.wait`, `the debug log runs ${((lastMs - reset.tsMs) / 1000).toFixed(0)} s past the reset (the driver waits 45 s; a 40 s timer would have fired)`)
 }
 
 function checkL1c(ctx, out) {
@@ -661,15 +729,16 @@ function checkL1c(ctx, out) {
   const end = ev(ctx, 'trigger.check.end', { result: 'not-now' })[0]
   if (!end) return out.fail(`${id}.not-now`, 'no trigger.check.end result=not-now', `check.end lines: ${ev(ctx, 'trigger.check.end').map(brief).join(' | ') || 'none'}`)
   out.pass(`${id}.not-now`, 'the check ended not-now', brief(end))
-  const bo = ctx.records.find((r) => r.n > end.n && r.event === 'trigger.state' && r.f.backoff === '1')
-  if (bo) out.pass(`${id}.backoff`, 'a trigger.state line shows backoff=1', brief(bo))
-  else out.fail(`${id}.backoff`, 'no trigger.state line with backoff=1 after the check', `state lines after: ${ctx.records.filter((r) => r.n > end.n && r.event === 'trigger.state').map(brief).join(' | ') || 'none'}`)
+  const bo = ctx.records.find((r) => r.n > end.n && r.event === 'trigger.state' && backoffMatches(ctx, r).ok)
+  if (bo) out.pass(`${id}.backoff`, `a trigger.state line shows backoff=${bo.f.backoff} (turns left, equal to ${retryTurnsText(ctx)})`, brief(bo))
+  else out.fail(`${id}.backoff`, `no trigger.state line with backoff equal to ${retryTurnsText(ctx)} after the check`, `state lines after: ${ctx.records.filter((r) => r.n > end.n && r.event === 'trigger.state').map(brief).join(' | ') || 'none'}`)
   const E = ev(ctx, 'compact.entry')[0]
   if (!E) return out.fail(`${id}.entry`, 'the typed /compact did not reach the hook', 'no compact.entry')
   out.pass(`${id}.entry`, 'the typed /compact reached the hook', brief(E))
-  const reset = ctx.records.find((r) => r.event === 'trigger.reset' && r.n > E.n)
-  if (!reset) return out.fail(`${id}.reset`, 'no trigger.reset after the typed compaction', `compact.entry at ${L(E)}`)
-  out.pass(`${id}.reset`, 'trigger.reset follows the typed compaction', `${L(reset)} reason=${reset.f.reason ?? '-'}`)
+  const rs = compactionReset(ctx, E)
+  if (!rs) return out.fail(`${id}.reset`, 'Path 1 was not reset after the typed compaction (no trigger.state cause=compact.completed, no loop_guard baseline)', `compact.entry at ${L(E)}`)
+  const reset = rs.r
+  out.pass(`${id}.reset`, `Path 1 was reset by the typed compaction: ${resetWhat(rs)}`, brief(reset))
   const later = ctx.records.filter((r) => r.n > reset.n && r.event === 'trigger.state')
   const bad = later.filter((r) => r.f.backoff !== null && r.f.backoff !== '0')
   if (bad.length) out.fail(`${id}.backoff-gone`, 'a trigger.state line after the reset still has a backoff', bad.map(brief).join(' | '))
@@ -710,8 +779,7 @@ function checkL2a(ctx, out) {
     out.fail(`${id}.verdict`, `the check said ${end.f.result}, not not-now; the prompt wording (design §7) is tracked against this (${plant})`, `${brief(end)} raw=${end.f.raw ?? '-'}`)
   }
   const st = ctx.records.find((r) => r.n >= end.n - 3 && r.event === 'trigger.state' && r.f.from === 'checking' && r.f.to === 'idle')
-  if (st && st.f.backoff === '1') out.pass(`${id}.backoff`, 'trigger.state checking→idle with backoff=1', brief(st))
-  else out.fail(`${id}.backoff`, 'expected trigger.state checking→idle with backoff=1', st ? brief(st) : 'no checking→idle line near the check end')
+  backoffAfterCheck(ctx, out, id, st)
   const entries = ev(ctx, 'compact.entry')
   if (entries.length === 0) out.pass(`${id}.no-compaction`, 'no compact.entry')
   else out.fail(`${id}.no-compaction`, 'a compaction ran', entries.map(brief).join(' | '))
@@ -797,8 +865,7 @@ function checkL2e(ctx, out) {
   if (end.f.result === 'no-answer' && /time/i.test(end.f.reason ?? '')) out.pass(`${id}.timeout`, `the check ended no-answer with a timeout reason: ${end.f.reason}`, brief(end))
   else out.fail(`${id}.timeout`, 'expected trigger.check.end result=no-answer with a timeout reason', brief(end))
   const st = ctx.records.find((r) => r.n > end.n - 4 && r.event === 'trigger.state' && r.f.from === 'checking' && r.f.to === 'idle')
-  if (st && st.f.backoff === '1') out.pass(`${id}.backoff`, 'trigger.state checking→idle with backoff=1', brief(st))
-  else out.fail(`${id}.backoff`, 'expected trigger.state checking→idle with backoff=1', st ? brief(st) : 'no checking→idle line near the check end')
+  backoffAfterCheck(ctx, out, id, st)
   if (ev(ctx, 'compact.entry').length === 0) out.pass(`${id}.no-compaction`, 'no compaction')
   else out.fail(`${id}.no-compaction`, 'a compaction ran', ev(ctx, 'compact.entry').map(brief).join(' | '))
 }
@@ -826,6 +893,64 @@ async function fallbackTranscript(ctx, out, id) {
   const ptr = after.find((x) => rowText(x.r).includes(fx.pointerHeader) && rowText(x.r).includes(fx.pointerAuthority))
   if (ptr) out.pass(`${id}.pointer`, 'the fallback pointer message follows the boundary', `row:${ptr.i}${summary ? `, summary row:${summary.i}` : ''}`)
   else out.fail(`${id}.pointer`, 'the pointer message from buildFallbackPointerMessage is not in the transcript after the boundary', `looked for "${fx.pointerHeader}…" in ${after.length} user rows`)
+}
+
+const HOST_NOT_ENOUGH_RE = /Not enough messages to compact\./
+
+/** Every pane snapshot and tick picture that shows the host's "Not enough messages to compact." line. */
+function hostRejectionSightings(ctx) {
+  const hits = []
+  for (const [k, v] of Object.entries(ctx.panes)) if (HOST_NOT_ENOUGH_RE.test(v)) hits.push(`pane-${k}.txt`)
+  for (const t of ctx.ticks) if (HOST_NOT_ENOUGH_RE.test(t.text)) hits.push(t.name)
+  return hits
+}
+
+/**
+ * L3a, and any run where /compact is typed right after /clear. The fork has nothing to read (compact.fork
+ * result=nothing-to-fork), so the plugin calls the host's own compaction, and the host refuses it ("Not enough
+ * messages to compact."). That rejection passes up through the plugin; the right outcome for the person is that
+ * message in the pane and nothing else: no boundary, no pointer message. The plugin logs no compact.return line then
+ * (an INFO here, raised with the plugin's author). If the host did compact (a boundary or a compact.return exists),
+ * the run is graded as an ordinary nothing-to-fork fallback instead.
+ */
+async function checkNothingToForkAfterClear(ctx, out, id) {
+  const entries = ev(ctx, 'compact.entry')
+  if (entries.length === 0) {
+    return out.info(`${id}.hook-not-reached`, `the hook was not reached: no compact.entry. A finding for the design if the host refused /compact itself. Pane: ${paneTail(ctx)}`)
+  }
+  const E = entries[0]
+  const ret = callLines(ctx, E.call, 'compact.return')[0]
+  const tr = loadTranscript(ctx)
+  const B = tr ? firstBoundary(tr) : null
+  const refusedReturn = ret && ret.f.kind === 'fallback' && (ret.f.nextResult === 'rejected' || ret.f.nextResult === 'skip')
+  if ((ret && !refusedReturn) || B) {
+    out.info(`${id}.host-compacted`, 'the host did compact after the nothing-to-fork, so this run is graded as a fallback (kind=fallback, boundary, pointer)', ret ? brief(ret) : `boundary row:${B.i}`)
+    return checkNothingToFork(ctx, out, id)
+  }
+  out.pass(`${id}.entry`, 'the typed /compact reached the hook', brief(E))
+  const fork = callLines(ctx, E.call, 'compact.fork')[0]
+  if (fork && fork.f.result === 'nothing-to-fork') out.pass(`${id}.fork`, 'compact.fork result=nothing-to-fork', brief(fork))
+  else out.fail(`${id}.fork`, 'expected compact.fork result=nothing-to-fork', fork ? brief(fork) : `no compact.fork line for call ${E.call} (path=${E.f.path ?? '-'})`)
+  const seen = hostRejectionSightings(ctx)
+  if (seen.length > 0) out.pass(`${id}.host-message`, 'the pane shows the host\'s "Not enough messages to compact." (the host refused; the rejection passed up through the plugin)', seen.slice(0, 3).join(', '))
+  else out.fail(`${id}.host-message`, 'the pane never showed the host\'s "Not enough messages to compact."', `pane: ${paneTail(ctx)}`)
+  if (!tr) out.info(`${id}.no-boundary`, 'no transcript to read, so "no boundary and no pointer" could not be confirmed', ctx.facts.transcript ?? 'transcript unset')
+  else {
+    out.pass(`${id}.no-boundary`, 'the transcript has no compact boundary (nothing was compacted)', `${tr.path} (${tr.rows.length} rows)`)
+    const fx = await fixedTexts(ctx)
+    const ptr = tr.rows.find((x) => isUserMsg(x.r) && rowText(x.r).includes(fx.pointerHeader) && rowText(x.r).includes(fx.pointerAuthority))
+    if (!ptr) out.pass(`${id}.no-pointer`, 'no fallback pointer message in the transcript')
+    else out.fail(`${id}.no-pointer`, 'a fallback pointer message was added although the compaction was refused', `row:${ptr.i}`)
+  }
+  if (ret) {
+    if (matches(ret, { kind: 'fallback', pointerAdded: 'false' }) && (ret.f.nextResult === 'rejected' || ret.f.nextResult === 'skip')) {
+      out.pass(`${id}.return`, `compact.return kind=fallback nextResult=${ret.f.nextResult} pointerAdded=false`, brief(ret))
+    } else {
+      out.fail(`${id}.return`, 'expected compact.return kind=fallback nextResult=rejected|skip pointerAdded=false', brief(ret))
+    }
+  } else {
+    out.info(`${id}.no-return`, 'no compact.return line follows the compact.fork (older log before nextResult=rejected was added)', `${L(E)}${fork ? `, ${L(fork)}` : ''}`)
+  }
 }
 
 async function checkNothingToFork(ctx, out, id) {
@@ -900,11 +1025,18 @@ function checkL3e(ctx, out) {
   else out.fail(`${id}.return`, 'expected compact.return kind=skip-aborted nextResult=none', brief(ret))
   const escMs = ctx.marks.escape?.[0] ?? null
   const tr = loadTranscript(ctx)
+  // A second compact.entry means the message typed after the Escape ran as a compaction: the host puts "/compact " back
+  // into the input box after Escape, so a driver that does not clear the box submits "/compact <its text>".
+  const second = ev(ctx, 'compact.entry').find((r) => r.call !== E.call)
+  const appended = /\/compact\s+Reply with exactly: STILL-WORKS-3E/.test(Object.values(ctx.panes).join('\n'))
+  const driverNote = second || appended
+    ? ` DRIVER BUG, not the plugin: the follow-up message was submitted as "/compact Reply with exactly: STILL-WORKS-3E", a second compaction (${[second ? `${L(second)} compact.entry call=${second.call}` : null, appended ? 'the pane shows the line' : null].filter(Boolean).join('; ')}), because the host puts "/compact " back into the input box after Escape and the driver did not clear it`
+    : ''
   if (!tr) out.fail(`${id}.no-boundary`, 'no transcript to read', ctx.facts.transcript ?? 'transcript unset')
   else {
     const bs = tr.rows.filter((x) => isBoundary(x.r) && (escMs === null || (rowTs(x) ?? 0) >= escMs - 1000))
     if (bs.length === 0) out.pass(`${id}.no-boundary`, 'no compact boundary row was added after the Escape', `${tr.rows.filter((x) => isBoundary(x.r)).length} boundary row(s) in the whole transcript`)
-    else out.fail(`${id}.no-boundary`, 'a compact boundary row was added after the Escape', bs.map((x) => `row:${x.i} at ${iso(rowTs(x))}`).join(', '))
+    else out.fail(`${id}.no-boundary`, 'a compact boundary row was added after the Escape', `${bs.map((x) => `row:${x.i} at ${iso(rowTs(x))}`).join(', ')}.${driverNote}`)
   }
   const toast = toastSightings(ctx, TOAST_RE, escMs)
   if (toast.length === 0) out.pass(`${id}.no-toast`, 'no fallback toast in the tick snapshots after the Escape')
@@ -914,15 +1046,29 @@ function checkL3e(ctx, out) {
     const a = answerAfterPrompt(tr, 'Reply with exactly: STILL-WORKS-3E', 'STILL-WORKS-3E')
     if (a.answer) out.pass(`${id}.still-works`, 'a message after the Escape got its reply', `prompt row:${a.prompt.i}, reply row:${a.answer.i}`)
     else if ((ctx.panes.t2 ?? '').split('STILL-WORKS-3E').length > 2) out.pass(`${id}.still-works`, 'a message after the Escape got its reply (pane; not in the transcript)', 'pane-t2.txt')
-    else out.fail(`${id}.still-works`, 'no reply to the message sent after the Escape', a.prompt ? `prompt row:${a.prompt.i}` : 'the prompt is not in the transcript')
+    else if (ctx.facts.t2_skipped) out.fail(`${id}.still-works`, 'no message was sent after the Escape, so the session could not be shown to still work', ctx.facts.t2_skipped)
+    else out.fail(`${id}.still-works`, 'no reply to the message sent after the Escape', `${a.prompt ? `prompt row:${a.prompt.i}` : 'the prompt is not in the transcript'}.${driverNote}`)
   }
 }
 
 // ---------------------------------------------------------------------------------------------
 // L6
 // ---------------------------------------------------------------------------------------------
+const THRASH_RE = /Autocompact is thrashing/
+
+/** The host's own message when the context refills to the limit within a few turns of the last compact, several times in a row. */
+function thrashRow(tr) {
+  if (!tr) return null
+  return tr.rows.find((x) => isAssistantText(x.r) && THRASH_RE.test(assistantTextOf(x.r))) ?? null
+}
+
 function checkL6(ctx, out) {
   const id = 'L6a'
+  const thrashTr = loadTranscript(ctx)
+  const thrash = thrashRow(thrashTr)
+  const thrashPane = [...Object.entries(ctx.panes)].find(([, v]) => THRASH_RE.test(v))
+  if (thrash) out.info(`${id}.thrash`, 'HOST THRASH GUARD stopped the turn: the transcript holds the host\'s "Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact" message in place of a reply. Re-size the run (smaller chunks, so that consecutive compactions are at least 4 model requests apart); this is not a plugin result', `row:${thrash.i}`)
+  else if (thrashPane) out.info(`${id}.thrash`, 'HOST THRASH GUARD message seen in a pane snapshot (not in the transcript): the host stopped the turn, not the plugin', `pane-${thrashPane[0]}.txt`)
   const entries = ev(ctx, 'compact.entry', { trigger: 'auto' })
   if (entries.length === 0) return out.fail(`${id}.entry`, 'no compact.entry trigger=auto (the engine did not compact; the window or the chunks are too small)', `entries: ${ev(ctx, 'compact.entry').map(brief).join(' | ') || 'none'}`)
   const first = entries[0]
@@ -935,7 +1081,7 @@ function checkL6(ctx, out) {
   if (ret1) out.info(`${id}.first-return`, `first compaction returned kind=${ret1.f.kind ?? '-'} messages=${ret1.f.messages ?? '-'}`, brief(ret1))
 
   const second = entries[1]
-  if (!second) out.info(`${id}.second`, `no second compaction in the turn; add chunks (more or bigger files) to reach the per-turn fallback (Neon's unit tests also cover it); ${entries.length} auto compaction(s) in the log`)
+  if (!second) out.info(`${id}.second`, `no second compaction in the turn; add chunk files (more of them, each small enough that consecutive compactions stay 4 or more model requests apart: bigger files trip the host's thrash guard) to reach the per-turn fallback (Neon's unit tests also cover it); ${entries.length} auto compaction(s) in the log`)
   else {
     if (matches(second, { path: 'loop-guard-fallback', turnCount: '1' })) out.pass(`${id}.second`, 'the second compaction: path=loop-guard-fallback turnCount=1', brief(second))
     else out.fail(`${id}.second`, 'expected the second compaction to have path=loop-guard-fallback turnCount=1', brief(second))
@@ -949,6 +1095,15 @@ function checkL6(ctx, out) {
   if (!tr) return
   const B = firstBoundary(tr)
   if (!B) return out.fail(`${id}.boundary`, 'no compact_boundary row in the transcript', `${tr.path}`)
+  // how far apart the engine's compactions were, in model requests: the host stops the turn (thrash guard) when the
+  // context refills within 3 turns of the last compact, 3 times in a row, so the run is sized for 4 or more
+  const bounds = tr.rows.filter((x) => isBoundary(x.r))
+  if (bounds.length >= 2) {
+    const reqId = (r) => r.requestId ?? r.message?.id ?? null
+    const gaps = bounds.slice(1).map((b, k) => new Set(tr.rows.filter((x) => x.i > bounds[k].i && x.i < b.i && x.r.type === 'assistant' && reqId(x.r)).map((x) => reqId(x.r))).size)
+    const low = gaps.filter((g) => g < 4).length
+    out.info(`${id}.spacing`, `model requests between consecutive compact boundaries: ${gaps.join(', ')}${low ? `; ${low} of ${gaps.length} below the 4 the run is sized for, so the host thrash guard may fire (chunks too big?)` : '; all 4 or more'}`, `boundary rows ${bounds.map((x) => x.i).join(',')}`)
+  }
   const chunkReads = tr.rows
     .filter((x) => x.r.type === 'assistant' && Array.isArray(x.r.message?.content))
     .flatMap((x) =>
@@ -979,14 +1134,14 @@ function checkL6(ctx, out) {
     const hit = token && replies.find((x) => assistantTextOf(x.r).includes(token))
     if (hit) {
       const full = expected && assistantTextOf(hit.r).replace(/\s+/g, ' ').includes(expected.replace(/\s+/g, ' '))
-      out.pass(`${id}.final`, `the final reply contains p10's last line${full ? '' : ` (the unique token ${token}; not the whole line)`}`, `row:${hit.i}`)
-    } else out.fail(`${id}.final`, `the final reply of the reading turn does not contain ${token || 'p10’s last line'}`, last ? `last assistant text row:${last.i}: ${assistantTextOf(last.r).slice(0, 160).replace(/\n/g, ' ')}` : 'no assistant text after the reading prompt')
+      out.pass(`${id}.final`, `the final reply contains the last chunk's last line${full ? '' : ` (the unique token ${token}; not the whole line)`}`, `row:${hit.i}`)
+    } else out.fail(`${id}.final`, `${thrash ? 'HOST THRASH GUARD stopped the turn, so ' : ''}the final reply of the reading turn does not contain ${token || 'the last chunk’s last line'}`, last ? `last assistant text row:${last.i}: ${assistantTextOf(last.r).slice(0, 160).replace(/\n/g, ' ')}` : 'no assistant text after the reading prompt')
   }
 
   // CLAUDE.md and the skill after compaction
   const cm = answerAfterPrompt(tr, 'What is the CLAUDE.md codeword', 'CLAUDEMD-OTTER-5521')
   if (cm.answer) out.pass(`${id}.claudemd`, 'the answer after compaction contains CLAUDEMD-OTTER-5521', `prompt row:${cm.prompt.i}, answer row:${cm.answer.i}`)
-  else out.fail(`${id}.claudemd`, 'the CLAUDE.md codeword CLAUDEMD-OTTER-5521 is not in the answer after compaction', cm.prompt ? `no assistant text with it after prompt row:${cm.prompt.i}` : 'the question is not in the transcript')
+  else out.fail(`${id}.claudemd`, `${thrash ? 'HOST THRASH GUARD stopped the session (its message is the only reply), so ' : ''}the CLAUDE.md codeword CLAUDEMD-OTTER-5521 is not in the answer after compaction`, cm.prompt ? `no assistant text with it after prompt row:${cm.prompt.i}` : 'the question is not in the transcript')
   const sk = tr.rows.find((x) => isUserMsg(x.r) && rowText(x.r).trim().startsWith('What is the skill codeword'))
   if (!sk) out.info(`${id}.skill`, 'the skill question is not in the transcript')
   else {
@@ -1008,7 +1163,7 @@ export const CHECKS = {
   L2c: checkL2c,
   L2d: checkL2d,
   L2e: checkL2e,
-  L3a: (ctx, out) => checkNothingToFork(ctx, out, 'L3a'),
+  L3a: (ctx, out) => checkNothingToForkAfterClear(ctx, out, 'L3a'),
   L3b: (ctx, out) => checkNothingToFork(ctx, out, 'L3b'),
   L3c: (ctx, out) => checkL3c(ctx, out, 'L3c', 'not-handoff'),
   L3c2: (ctx, out) => checkL3c(ctx, out, 'L3c2', 'empty'),

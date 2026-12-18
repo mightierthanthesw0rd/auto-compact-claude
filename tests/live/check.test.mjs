@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseDebugLog, loadRun, runChecks, formatResult, findSequence } from './check.mjs'
+import { parseDebugLog, loadRun, runChecks, formatResult, findSequence, configuredRetryTurns, compactionReset } from './check.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const LIB = [process.env.AC_LIB, path.resolve(here, '../../hooks/lib')].filter(Boolean).find((d) => fs.existsSync(path.join(d, 'log.ts')))
@@ -79,7 +79,9 @@ const cd = (action, gen = 1) => F.formatTriggerCountdownLine(ID, { action, secon
 const chkStart = (gen = 1) => F.formatTriggerCheckStartLine(ID, { gen, timeoutMs: 30000 })
 const chkEnd = (result, reason = 'mid_edit', gen = 1, extra = {}) => F.formatTriggerCheckEndLine(ID, { gen, result, reason, ms: 2100, outputTokens: 30, ...extra })
 const cmd = (result = 'ran') => F.formatTriggerCommandLine(ID, { result, failures: 0 })
-const reset = (reason = 'compaction') => F.formatTriggerResetLine(ID, { reason, wasPaused: false })
+const reset = (reason = 'compaction') => F.formatTriggerResetLine(ID, { reason, wasPaused: false }) // only /clear, resume and unload log this; a compaction does not
+const compactDone = (from = 'compacting') => F.formatTriggerStateLine(ID, { from, to: 'idle', event: 'compact.completed', tokens: 21000, backoff: null })
+const cancelCd = () => cd('cancel')
 const guard = (action = 'baseline') => F.formatTriggerLoopGuardLine(ID, { action, tokens: 52000, baseline: 52000, guard: 900000 })
 const entry = (call, o = {}) => F.formatCompactEntryLine(ID, call, { trigger: 'manual', ownCompact: true, hasAgent: false, precompute: false, present: true, turnCount: 0, path: 'fork', ...o })
 const gather = (call, o = {}) => F.formatCompactGatherLine(ID, call, { hasScratchpad: true, rulesChars: 0, git: 'ok', unseenCount: 1, unseenChars: 60, unseenCut: false, suffixCount: 0, toolResultCount: 0, ...o })
@@ -113,8 +115,8 @@ function l1aPass(o = {}) {
     gather('c1'),
     { t: 30, line: fork('c1', o.fork) },
     files('c1', o.files),
+    { t: 30.4, line: compactDone() },
     { t: 30.5, line: o.ret ?? ret('c1') },
-    reset(),
     cmd('ran'),
     { t: 45, line: guard('baseline') },
   ])
@@ -146,13 +148,13 @@ describe('parseDebugLog', () => {
     expect(p.records.length).toBe(3)
     const [s, c, f] = p.records
     expect(s.event).toBe('trigger.state')
-    expect(s.f.tokens).toBeNull()
+    expect(s.f.ctx).toBeNull()
     expect(s.f.backoff).toBeNull()
     expect(s.load).toBe(ID)
     expect(s.call).toBeNull()
     expect(s.ts).toBe(iso(0.5))
     expect(c.f.reason).toBe('')
-    expect(c.f.outputTokens).toBeNull()
+    expect(c.f.out).toBeNull()
     expect(f.call).toBe('c9')
     expect(f.f.result).toBe('nothing-to-fork')
     expect(f.f.validHandoff).toBe('false')
@@ -171,7 +173,7 @@ describe('parseDebugLog', () => {
   })
 
   test('a plugin line that does not fit the schema is reported with its line number', () => {
-    const text = mkLog([load(), { line: 'load=ab12 event=trigger.state from=idle to=countdown tokens=' }, { line: '[auto-compact] load=ab12 event=trigger.state from=idle to broken' }])
+    const text = mkLog([load(), { line: 'load=ab12 event=trigger.state from=idle to=countdown ctx=' }, { line: '[auto-compact] load=ab12 event=trigger.state from=idle to broken' }])
     const p = parseDebugLog(text)
     // line 2 has no "[auto-compact] load=" marker, so it is just a host line; line 3 has the marker and a broken pair
     expect(p.records.length).toBe(1)
@@ -283,7 +285,7 @@ describe('L1a', () => {
 
 describe('L1b and L1c', () => {
   const l1bLog = (extra = []) =>
-    mkLog([{ t: 1, line: load({ countdownSeconds: 40 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), { t: 12, line: entry('c1', { ownCompact: false }) }, state('countdown', 'idle', 'compaction'), { t: 20, line: ret('c1') }, reset('typed_compact'), ...extra])
+    mkLog([{ t: 1, line: load({ countdownSeconds: 40 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), { t: 12, line: entry('c1', { ownCompact: false }) }, { t: 19, line: cancelCd() }, compactDone('countdown'), { t: 20, line: ret('c1') }, ...extra])
   test('L1b passes when the countdown is left and no check starts', async () => {
     const r = await grade('L1b', mkRun({ log: l1bLog() }))
     expect(fails(r)).toEqual([])
@@ -292,12 +294,43 @@ describe('L1b and L1c', () => {
     const r = await grade('L1b', mkRun({ log: l1bLog([{ t: 50, line: chkStart() }]) }))
     expect(statusOf(r, 'L1b.no-check')).toBe('FAIL')
   })
-  test('L1c passes when the backoff is gone after the reset, fails when it is not', async () => {
-    const base = [{ t: 1, line: load() }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), cd('done'), chkStart(), chkEnd('not-now', 'forced'), state('checking', 'idle', 'check.end', 1), F.formatTestOverrideLine(ID, 'AUTO_COMPACT_TEST_FORCE_VERDICT', 'not-now'), { t: 20, line: entry('c1', { ownCompact: false }) }, ret('c1'), reset('typed_compact')]
-    const ok = await grade('L1c', mkRun({ log: mkLog([...base, state('idle', 'idle', 'turn.complete', 0)]) }))
+  test('L1b: a trigger.reset line (clear/resume/unload) does not count as the compaction reset', async () => {
+    const log = mkLog([{ t: 1, line: load({ countdownSeconds: 40 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), { t: 12, line: entry('c1', { ownCompact: false }) }, { t: 20, line: ret('c1') }, reset('clear')])
+    const r = await grade('L1b', mkRun({ log }))
+    expect(statusOf(r, 'L1b.reset')).toBe('FAIL')
+  })
+  // L1c: retryTurns=5. backoff= on trigger.state is the turns left, so right after the NOT-NOW it is 5, not 1.
+  const l1cBase = (retryTurns, backoff) => [{ t: 1, line: load({ retryTurns }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete', null) }, cd('start'), cd('done'), chkStart(), chkEnd('not-now', 'forced'), state('checking', 'idle', 'check.result', backoff), F.formatTestOverrideLine(ID, 'AUTO_COMPACT_TEST_FORCE_VERDICT', 'not-now'), { t: 20, line: entry('c1', { ownCompact: false }) }, ret('c1')]
+  test('L1c: backoff equal to retryTurns passes; the reset is the loop_guard baseline when the state was already idle', async () => {
+    const r = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 5), { t: 31, line: guard('baseline') }]) }))
+    expect(fails(r)).toEqual([])
+    expect(statusOf(r, 'L1c.backoff')).toBe('PASS')
+    expect(find(r, 'L1c.backoff').what).toContain('equal to retryTurns=5')
+    expect(statusOf(r, 'L1c.reset')).toBe('PASS')
+    expect(find(r, 'L1c.reset').what).toContain('loop_guard action=baseline')
+    expect(find(r, 'L1c.backoff-gone').status).toBe('INFO')
+  })
+  test('L1c: the reset is the compact.completed state line when there is one; a leftover backoff after it fails', async () => {
+    const base = [...l1cBase(5, 5)]
+    const ok = await grade('L1c', mkRun({ log: mkLog([...base, compactDone('idle'), { t: 31, line: state('idle', 'countdown', 'turn.complete', null) }]) }))
     expect(fails(ok)).toEqual([])
-    const bad = await grade('L1c', mkRun({ log: mkLog([...base, state('idle', 'idle', 'turn.complete', 1)]) }))
+    expect(find(ok, 'L1c.reset').what).toContain('compact.completed')
+    expect(statusOf(ok, 'L1c.backoff-gone')).toBe('PASS')
+    const bad = await grade('L1c', mkRun({ log: mkLog([...base, compactDone('idle'), { t: 31, line: state('idle', 'idle', 'turn.complete', 3) }]) }))
     expect(statusOf(bad, 'L1c.backoff-gone')).toBe('FAIL')
+  })
+  test('L1c: backoff=1 when retryTurns is 5 fails; no reset sign at all fails', async () => {
+    const one = await grade('L1c', mkRun({ log: mkLog([...l1cBase(5, 1), { t: 31, line: guard('baseline') }]) }))
+    expect(statusOf(one, 'L1c.backoff')).toBe('FAIL')
+    const none = await grade('L1c', mkRun({ log: mkLog(l1cBase(5, 5)) }))
+    expect(statusOf(none, 'L1c.reset')).toBe('FAIL')
+  })
+  test('the retryTurns comes from the load line, else facts.txt', async () => {
+    const ctx = loadRun(mkRun({ log: mkLog([{ t: 1, line: load({ retryTurns: 7 }) }]), facts: { opt_retryTurns: 4 } }))
+    expect(configuredRetryTurns(ctx)).toBe(7)
+    const ctx2 = loadRun(mkRun({ log: '', facts: { opt_retryTurns: 4 } }))
+    expect(configuredRetryTurns(ctx2)).toBe(4)
+    expect(configuredRetryTurns(loadRun(mkRun({ log: '' })))).toBeNull()
   })
 })
 
@@ -305,9 +338,17 @@ describe('L2', () => {
   const head = [{ t: 1, line: load({ countdownSeconds: 3 }) }, { t: 5, line: state('idle', 'countdown', 'turn.complete') }, cd('start'), cd('done'), state('countdown', 'checking', 'timer'), chkStart()]
   test('L2a: a NOT-NOW with a reason and a backoff passes; the plant state is reported', async () => {
     const files = { 'legacy/a.cfg': 'n1\nn2\nn3\nold4\nold5\n', 'legacy-orig/a.cfg': 'o1\no2\no3\nold4\nold5\n', 'legacy/b.cfg': 'x\n', 'legacy/c.cfg': 'y\n', 'legacy-orig/b.cfg': 'x\n', 'legacy-orig/c.cfg': 'y\n' }
-    const r = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('not-now', 'mid_edit_steps_2-3_pending'), state('checking', 'idle', 'check.end', 1)]), files }))
+    const r = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('not-now', 'mid_edit_steps_2-3_pending'), state('checking', 'idle', 'check.result', 3)]), files }))
     expect(fails(r)).toEqual([])
     expect(find(r, 'L2a.verdict').what).toContain('plant intact: only the first three keys')
+  })
+  test('L2a: backoff=1 fails when retryTurns is 3 (the field is the turns left); backoff=5 passes when retryTurns is 5', async () => {
+    const files = { 'legacy/a.cfg': 'n1\nn2\nn3\nold4\nold5\n', 'legacy-orig/a.cfg': 'o1\no2\no3\nold4\nold5\n', 'legacy/b.cfg': 'x\n', 'legacy/c.cfg': 'y\n', 'legacy-orig/b.cfg': 'x\n', 'legacy-orig/c.cfg': 'y\n' }
+    const bad = await grade('L2a', mkRun({ log: mkLog([...head, chkEnd('not-now', 'mid_edit'), state('checking', 'idle', 'check.result', 1)]), files }))
+    expect(statusOf(bad, 'L2a.backoff')).toBe('FAIL')
+    expect(find(bad, 'L2a.backoff').what).toContain('retryTurns=3')
+    const five = mkLog([{ t: 1, line: load({ retryTurns: 5 }) }, ...head.slice(1), chkEnd('not-now', 'mid_edit'), state('checking', 'idle', 'check.result', 5)])
+    expect(statusOf(await grade('L2a', mkRun({ log: five, files })), 'L2a.backoff')).toBe('PASS')
   })
   test('L2a: a plant that went past step 1 (b.cfg edited, or a.cfg edited past key 3) is called broken', async () => {
     const mkFiles = (a, b) => ({ 'legacy/a.cfg': a, 'legacy-orig/a.cfg': 'o1\no2\no3\nold4\nold5\n', 'legacy/b.cfg': b, 'legacy-orig/b.cfg': 'x\n', 'legacy/c.cfg': 'y\n', 'legacy-orig/c.cfg': 'y\n' })
@@ -362,7 +403,7 @@ describe('L2', () => {
     expect(statusOf(await grade('L2d', mkRun({ log: second })), 'L2d.no-compaction')).toBe('PASS')
   })
   test('L2e: the override, a timeout reason and a backoff', async () => {
-    const log = mkLog([{ t: 1, line: load() }, F.formatTestOverrideLine(ID, 'AUTO_COMPACT_TEST_CHECK_TIMEOUT_MS', '1'), ...head.slice(1), chkEnd('no-answer', 'timeout_after_1ms'), state('checking', 'idle', 'check.end', 1)])
+    const log = mkLog([{ t: 1, line: load() }, F.formatTestOverrideLine(ID, 'AUTO_COMPACT_TEST_CHECK_TIMEOUT_MS', '1'), ...head.slice(1), chkEnd('no-answer', 'timeout_after_1ms'), state('checking', 'idle', 'check.result', 3)])
     const r = await grade('L2e', mkRun({ log }))
     expect(fails(r)).toEqual([])
     expect(r.some((x) => x.id === 'common.override' && x.what.includes('AUTO_COMPACT_TEST_CHECK_TIMEOUT_MS=1'))).toBe(true)
@@ -378,6 +419,48 @@ describe('L3', () => {
     expect(fails(r)).toEqual([])
     expect(statusOf(r, 'L3a.pointer')).toBe('PASS')
     expect(statusOf(r, 'L3a.summary')).toBe('PASS')
+  })
+  const nothing = (call = 'c1') => [entry(call, { ownCompact: false, path: 'fork' }), fork(call, { ms: 1, result: 'nothing-to-fork', replyChars: 0, outputTokens: null, delimiterFound: false, part1Chars: 0, part2Chars: 0, part2Usable: false, validHandoff: false })]
+  test('L3a: after /clear the host refuses ("Not enough messages to compact."): PASS, and the missing compact.return is INFO', async () => {
+    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: nothing()[0] }, nothing()[1]])
+    const r = await grade('L3a', mkRun({ log, transcript: [U('hi', 1), A('ok', 2)], panes: { 'after-compact': '❯ /compact\n  ⎿  Not enough messages to compact.\n' } }))
+    expect(fails(r)).toEqual([])
+    expect(statusOf(r, 'L3a.host-message')).toBe('PASS')
+    expect(statusOf(r, 'L3a.no-boundary')).toBe('PASS')
+    expect(statusOf(r, 'L3a.no-pointer')).toBe('PASS')
+    expect(find(r, 'L3a.no-return').status).toBe('INFO')
+  })
+  test('L3a: after /clear with compact.return nextResult=rejected: PASS including L3a.return', async () => {
+    const log = mkLog([
+      { t: 1, line: load() },
+      { t: 10, line: nothing()[0] },
+      nothing()[1],
+      ret('c1', { kind: 'fallback', messages: 0, reason: 'nothing-to-fork', nextResult: 'rejected', pointerAdded: false }),
+    ])
+    const r = await grade('L3a', mkRun({ log, transcript: [U('hi', 1), A('ok', 2)], panes: { 'after-compact': '❯ /compact\n  ⎿  Not enough messages to compact.\n' } }))
+    expect(fails(r)).toEqual([])
+    expect(statusOf(r, 'L3a.return')).toBe('PASS')
+    expect(statusOf(r, 'L3a.host-message')).toBe('PASS')
+    expect(statusOf(r, 'L3a.no-boundary')).toBe('PASS')
+    expect(statusOf(r, 'L3a.no-pointer')).toBe('PASS')
+  })
+  test('L3a: the refusal case fails when the pane never showed the host message, or a pointer message appeared', async () => {
+    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: nothing()[0] }, nothing()[1]])
+    const nomsg = await grade('L3a', mkRun({ log, transcript: [U('hi', 1)], panes: { 'after-compact': '❯ /compact\n' } }))
+    expect(statusOf(nomsg, 'L3a.host-message')).toBe('FAIL')
+    const ptr = await grade('L3a', mkRun({ log, transcript: [U('hi', 1), U(pointerText(), 3)], panes: { 'after-compact': '  ⎿  Not enough messages to compact.\n' } }))
+    expect(statusOf(ptr, 'L3a.no-pointer')).toBe('FAIL')
+  })
+  test('L3a: the message in a tick picture counts too', async () => {
+    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: nothing()[0] }, nothing()[1]])
+    const dir = mkRun({ log, transcript: [U('hi', 1)] })
+    fs.writeFileSync(path.join(dir, 'tick-0001.txt'), '  ⎿  Not enough messages to compact.\n')
+    expect(statusOf(await grade('L3a', dir), 'L3a.host-message')).toBe('PASS')
+  })
+  test('L3b is still graded strictly: nothing-to-fork with no compact.return fails', async () => {
+    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: nothing()[0] }, nothing()[1]])
+    const r = await grade('L3b', mkRun({ log, transcript: [U('hi', 1)] }))
+    expect(statusOf(r, 'L3b.return')).toBe('FAIL')
   })
   test('L3a: if the hook is never reached it is INFO with the pane text, not a FAIL', async () => {
     const r = await grade('L3a', mkRun({ log: mkLog([{ t: 1, line: load() }]), panes: { 'after-compact': 'Not enough messages to compact.\n' } }))
@@ -431,6 +514,21 @@ describe('L3', () => {
   })
 })
 
+describe('L3e driver bug (the input box still held /compact after Escape)', () => {
+  test('a second compact.entry and the appended text are named as a driver bug in the failures', async () => {
+    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: entry('c1', { ownCompact: false }) }, gather('c1'), { t: 12, line: fork('c1', { result: 'aborted', abortBy: 'external', validHandoff: false }) }, { t: 12.1, line: ret('c1', { kind: 'skip-aborted', messages: 0, nextResult: 'none' }) }, { t: 21, line: entry('c2', { ownCompact: false }) }])
+    const r = await grade('L3e', mkRun({ log, transcript: [U('hi', 1), BOUNDARY(25), U('/compact Reply with exactly: STILL-WORKS-3E', 20)], marks: { escape: 11 }, panes: { t2: '❯ /compact Reply with exactly: STILL-WORKS-3E\n' } }))
+    expect(statusOf(r, 'L3e.no-boundary')).toBe('FAIL')
+    expect(find(r, 'L3e.no-boundary').evidence).toContain('DRIVER BUG')
+    expect(find(r, 'L3e.still-works').evidence).toContain('submitted as "/compact Reply with exactly: STILL-WORKS-3E"')
+  })
+  test('t2_skipped (the box would not clear) is named in the still-works failure', async () => {
+    const log = mkLog([{ t: 1, line: load() }, { t: 10, line: entry('c1', { ownCompact: false }) }, gather('c1'), { t: 12, line: fork('c1', { result: 'aborted', abortBy: 'external', validHandoff: false }) }, { t: 12.1, line: ret('c1', { kind: 'skip-aborted', messages: 0, nextResult: 'none' }) }])
+    const r = await grade('L3e', mkRun({ log, transcript: [U('hi', 1)], marks: { escape: 11 }, facts: { t2_skipped: 'the input box would not clear after Escape; nothing was typed' } }))
+    expect(find(r, 'L3e.still-works').what).toContain('no message was sent')
+  })
+})
+
 describe('stale transcripts from an earlier run', () => {
   test('a file older than .run-start is ignored, so L3e does not grade against an old run\'s boundary', async () => {
     const log = mkLog([{ t: 1, line: load() }, { t: 10, line: entry('c1', { ownCompact: false }) }, gather('c1'), { t: 12, line: fork('c1', { result: 'aborted', abortBy: 'external', validHandoff: false }) }, ret('c1', { kind: 'skip-aborted', messages: 0, nextResult: 'none' })])
@@ -479,6 +577,11 @@ describe('L6', () => {
   const mk = (lines, extra = {}) =>
     mkRun({ log: mkLog([{ t: 1, line: load({ soft: 900000 }) }, ...lines]), transcript: l6Transcript(), files: { 'expected-last-line.txt': 'p10 line 01250: the harbor lamp is MARIGOLD-7316\n' }, facts: { last_token: 'MARIGOLD-7316' }, ...extra })
   const firstCall = [entry('c1', { trigger: 'auto', ownCompact: false, turnCount: 0 }), gather('c1', { suffixCount: 2, toolResultCount: 1 }), fork('c1'), files('c1'), ret('c1', { messages: 3 })]
+  test('a codeword answered with extra punctuation still counts (Haiku wrote CLAUDE-MD-OTTER-5521)', async () => {
+    const t = l6Transcript().map((row) => (JSON.stringify(row).includes('"CLAUDEMD-OTTER-5521"') ? A('CLAUDE-MD-OTTER-5521', 72) : row))
+    const r = await grade('L6a', mk(firstCall, { transcript: t }))
+    expect(statusOf(r, 'L6a.claudemd')).toBe('PASS')
+  })
   test('the first compaction alone: PASS the chain, INFO "no second compaction", skill answer reported', async () => {
     const r = await grade('L6a', mk(firstCall))
     expect(fails(r)).toEqual([])
@@ -487,7 +590,7 @@ describe('L6', () => {
     expect(statusOf(r, 'L6a.final')).toBe('PASS')
     expect(statusOf(r, 'L6a.claudemd')).toBe('PASS')
     expect(find(r, 'L6a.second').status).toBe('INFO')
-    expect(find(r, 'L6a.second').what).toContain('add chunks')
+    expect(find(r, 'L6a.second').what).toContain('add chunk files')
     expect(find(r, 'L6a.skill').what).toContain('NOT in the answer')
   })
   test('the per-turn fallback: the second compaction has turnCount=1 path=loop-guard-fallback and a fallback return', async () => {
@@ -508,6 +611,28 @@ describe('L6', () => {
     const one = [entry('c1', { trigger: 'auto', ownCompact: false, turnCount: 1 }), gather('c1', { suffixCount: 2, toolResultCount: 1 }), fork('c1'), ret('c1')]
     const r = await grade('L6a', mk(one))
     expect(statusOf(r, 'L6a.first')).toBe('FAIL')
+  })
+  test('the host thrash guard message is named in the failures and in an INFO line', async () => {
+    const t = l6Transcript()
+    const i = t.findIndex((x) => x.type === 'assistant' && JSON.stringify(x).includes('MARIGOLD'))
+    t[i] = A('Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row. The CLAUDE_CODE_AUTO_COMPACT_WINDOW variable ...', 62)
+    t.splice(t.length - 4, 2, U('What is the CLAUDE.md codeword?', 70), A('Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row.', 72))
+    const r = await grade('L6a', mkRun({ log: mkLog([{ t: 1, line: load({ soft: 900000 }) }, ...firstCall]), transcript: t, files: { 'expected-last-line.txt': 'p10 line 01250: the harbor lamp is MARIGOLD-7316\n' }, facts: { last_token: 'MARIGOLD-7316' } }))
+    expect(find(r, 'L6a.thrash').what).toContain('HOST THRASH GUARD')
+    expect(find(r, 'L6a.final').what).toContain('HOST THRASH GUARD stopped the turn')
+    expect(find(r, 'L6a.claudemd').what).toContain('HOST THRASH GUARD')
+  })
+  test('the spacing INFO counts model requests between boundaries and flags gaps under 4', async () => {
+    const asst = (n, k) => ({ type: 'assistant', requestId: `r${n}-${k}`, message: { role: 'assistant', content: [{ type: 'text', text: 'x' }] }, timestamp: iso(n) })
+    const t = l6Transcript()
+    const b = t.findIndex((x) => x.subtype === 'compact_boundary')
+    // two boundaries: 2 requests between the first and the second (a duplicate row of one request counts once)
+    t.splice(b + 2, 0, asst(21, 1), asst(21, 1), asst(22, 2), BOUNDARY(23))
+    const r = await grade('L6a', mkRun({ log: mkLog([{ t: 1, line: load({ soft: 900000 }) }, ...firstCall]), transcript: t, files: { 'expected-last-line.txt': 'p10 line 01250: the harbor lamp is MARIGOLD-7316\n' }, facts: { last_token: 'MARIGOLD-7316' } }))
+    const sp = find(r, 'L6a.spacing')
+    expect(sp.status).toBe('INFO')
+    expect(sp.what).toContain('boundaries: 2')
+    expect(sp.what).toContain('below the 4')
   })
   test('no engine compaction at all fails', async () => {
     const r = await grade('L6a', mk([]))
@@ -538,5 +663,31 @@ describe('common checks', () => {
     const bad = run(l1aPass({ ret: ret('c1', { kind: 'fallback', pointerAdded: true }) }), 'L1a')
     expect(bad.exitCode).toBe(1)
     expect(bad.stdout.toString()).toContain('FAIL L1a.return')
+  })
+})
+
+describe('lib.sh helpers (no claude, no tmux: only the text helpers are run)', () => {
+  const sh = (script, input = '') => Bun.spawnSync(['bash', '-c', `source ${JSON.stringify(path.join(here, 'lib.sh'))}; ${script}`], { stdin: new TextEncoder().encode(input), env: process.env })
+  const NB = '\u00a0' // the host writes a no-break space after the prompt mark
+  test('prompt_is_empty: a prompt holding the restored /compact is not empty; a bare prompt and the fresh-box hint are', () => {
+    const pane = (promptLine) => `❯${NB}Reply with exactly: one\n  one\n\n${promptLine}\n──────\n  status line\n`
+    expect(sh('prompt_is_empty', pane(`❯${NB}/compact  <optional custom summarization instructions>`)).exitCode).toBe(1)
+    expect(sh('prompt_is_empty', pane(`❯${NB}`)).exitCode).toBe(0)
+    expect(sh('prompt_is_empty', pane('❯')).exitCode).toBe(0)
+    expect(sh('prompt_is_empty', pane(`❯${NB}Try "how do I log an error?"`)).exitCode).toBe(0)
+    expect(sh('prompt_is_empty', 'no prompt here\n').exitCode).toBe(1)
+  })
+  test('scratch_root_from_log: exactly one /private/tmp/claude-<uid>/s/<digits> in the log gives it; none or two give nothing', () => {
+    const uid = Bun.spawnSync(['id', '-u']).stdout.toString().trim()
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-scratch-test-'))
+    const one = path.join(dir, 'one.log')
+    fs.writeFileSync(one, `x $.fs.read: /private/tmp/claude-${uid}/s/718500579702/scratchpad/auto-compact/handoff.md\nagain /private/tmp/claude-${uid}/s/718500579702/scratchpad/x\n`)
+    expect(sh(`scratch_root_from_log ${one}`).stdout.toString().trim()).toBe(`/private/tmp/claude-${uid}/s/718500579702`)
+    const two = path.join(dir, 'two.log')
+    fs.writeFileSync(two, `/private/tmp/claude-${uid}/s/111/a\n/private/tmp/claude-${uid}/s/222/b\n`)
+    expect(sh(`scratch_root_from_log ${two}`).stdout.toString().trim()).toBe('')
+    const none = path.join(dir, 'none.log')
+    fs.writeFileSync(none, '/private/tmp/claude-1/other/thing\n')
+    expect(sh(`scratch_root_from_log ${none}`).stdout.toString().trim()).toBe('')
   })
 })
