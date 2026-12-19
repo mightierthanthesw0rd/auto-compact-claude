@@ -72,15 +72,15 @@ describe('HANDOFF_PROMPT_TEMPLATE placeholders', () => {
   })
 
   // The instructions file name is a parameter: Claude Code passes CLAUDE.md, another host
-  // passes its own. The CLAUDE.md render keeps the original wording at all three places.
-  test('the instructions file name fills all three places; CLAUDE.md keeps the original wording', () => {
+  // passes its own. The file name fills each place directly, with no article before it (so AGENTS.md never reads "a AGENTS.md").
+  test('the instructions file name fills all three places', () => {
     const claude = buildHandoffPrompt(HANDOFF_PROMPT_TEMPLATE, SAMPLE_INPUTS)
-    expect(claude).toContain('Never propose edits to a CLAUDE.md as done')
+    expect(claude).toContain('Never propose edits to CLAUDE.md as done')
     expect(claude).toContain('missing from memory and CLAUDE.md.')
     expect(claude).toContain('Do not copy rules already in CLAUDE.md or memory.')
 
     const other = buildHandoffPrompt(HANDOFF_PROMPT_TEMPLATE, { ...SAMPLE_INPUTS, instructionsFile: 'AGENTS.md' })
-    expect(other).toContain('Never propose edits to a AGENTS.md as done')
+    expect(other).toContain('Never propose edits to AGENTS.md as done')
     expect(other).toContain('missing from memory and AGENTS.md.')
     expect(other).toContain('Do not copy rules already in AGENTS.md or memory.')
     expect(other).not.toContain('CLAUDE.md')
