@@ -1,6 +1,6 @@
 // Text for the `/auto-compact:thresholds` command and for the post-compaction notice.
 //
-// Pure functions, no host globals: the adapter (hooks/register.ts) reads the live values
+// Pure functions, no host globals: the adapter (claude-code/register.ts) reads the live values
 // (options in effect, context size, trigger state) and passes them in; the strings come
 // out ready to show. Kept separate so the wording can be unit-tested.
 

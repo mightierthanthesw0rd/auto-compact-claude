@@ -1,4 +1,4 @@
-// Task 2a (tests-first): tests for hooks/lib/log.ts against the locked v1.0.0 contract.
+// Task 2a (tests-first): tests for core/log.ts against the locked v1.0.0 contract.
 // Every line starts with `[auto-compact] load=<loadId> event=<eventName>` (plus
 // `call=<callId>` on Path 2 lines), is single-line `key=value` pairs (newlines/CR
 // sanitized), never logs user prompt text, and caps `reason`/`raw` at 200 chars.
@@ -23,7 +23,7 @@ import {
   formatTriggerPauseLine,
   formatTriggerResetLine,
   formatTriggerStateLine,
-} from '../hooks/lib/log'
+} from '../core/log'
 
 const LOAD = '7f3a'
 const CALL = 'c2'

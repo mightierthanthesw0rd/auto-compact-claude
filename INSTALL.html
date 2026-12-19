@@ -412,7 +412,7 @@ grep '\[auto-compact\]' &lt;path&gt; | grep -E 'event=(load|trigger\.state|compa
 <dl>
   <dt>Signs</dt><dd>Claude doesn't seem to know what it was doing, or it carries on with work without asking.</dd>
   <dt>Diagnose</dt><dd>Ask Claude: &ldquo;Quote the message in your context that starts with [auto-compact].&rdquo; There should be one, carrying the handoff and the session rules. If it is missing, the compaction fell back (see <a href="#p-fallback">above</a>) or the plugin did not run. If the message is there, open <code>handoff.md</code> in the session's scratchpad and check whether it holds the state you expected; an earlier copy is in <code>handoff.prev1.md</code>.</dd>
-  <dt>Fix</dt><dd>Tell Claude to act on the <code>[auto-compact]</code> message. A session may carry on only with work you approved before the compaction; one that starts anything else on its own is a finding against the handoff prompt in <code>hooks/lib/prompts.ts</code>.</dd>
+  <dt>Fix</dt><dd>Tell Claude to act on the <code>[auto-compact]</code> message. A session may carry on only with work you approved before the compaction; one that starts anything else on its own is a finding against the handoff prompt in <code>core/prompts.ts</code>.</dd>
 </dl>
 </div>
 

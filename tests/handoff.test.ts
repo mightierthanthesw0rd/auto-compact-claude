@@ -1,4 +1,4 @@
-// Task 2a (tests-first): tests for hooks/lib/handoff.ts against the locked v1.0.0 contract.
+// Task 2a (tests-first): tests for core/handoff.ts against the locked v1.0.0 contract.
 // Written before the module exists; every assertion here is part of the contract the
 // implementation must satisfy. The module does not exist yet, so these tests fail on
 // import until implementation lands.
@@ -17,8 +17,8 @@ import {
   parseSafetyVerdict,
   planRotation,
   splitHandoffReply,
-} from '../hooks/lib/handoff'
-import type { HandoffPromptInputs, MinimalSessionMessage, MinimalToolResult, MinimalToolUse } from '../hooks/lib/handoff'
+} from '../core/handoff'
+import type { HandoffPromptInputs, MinimalSessionMessage, MinimalToolResult, MinimalToolUse } from '../core/handoff'
 
 const toolUse = (id: string, tool: string, input: Record<string, unknown> = {}): MinimalToolUse =>
   ({ tool_use_id: id, tool, input })

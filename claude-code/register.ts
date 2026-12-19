@@ -19,7 +19,7 @@ import {
   parseSafetyVerdict,
   planRotation,
   splitHandoffReply,
-} from './lib/handoff'
+} from '../core/handoff'
 import {
   formatCompactEntryLine,
   formatCompactFilesLine,
@@ -38,17 +38,17 @@ import {
   formatTriggerPauseLine,
   formatTriggerResetLine,
   formatTriggerStateLine,
-} from './lib/log'
-import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from './lib/prompts'
-import { formatCompactNotice, formatThresholds } from './lib/thresholds'
-import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from './lib/trigger'
-import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
+} from '../core/log'
+import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from '../core/prompts'
+import { formatCompactNotice, formatThresholds } from '../core/thresholds'
+import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from '../core/trigger'
+import { createInitialState, normalizeConfig, stepTrigger } from '../core/trigger'
 
 // Host adapter for the auto-compact plugin (v1.0.0 redesign).
 //
 // The host requires `$` to be passed only to functions declared at the top level of
 // this file, and every `$.env.get(...)` call to spell its env-var name as an inline
-// string literal. Keep all `$` helpers top-level here and keep pure logic in hooks/lib/.
+// string literal. Keep all `$` helpers top-level here and keep pure logic in core/.
 
 export const PLUGIN_VERSION = '1.1.0'
 export const SAFETY_CHECK_TIMEOUT_MS = 30_000

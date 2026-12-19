@@ -4,7 +4,7 @@ Work the plugin may take on later. Each entry says what the problem is, what is 
 
 ## 1. Retired: a compaction refused while nothing is running waits for the user
 
-Removed on 2026-12-19 (Alden): the v1.0.0 redesign removed the problem. A refused compaction command now returns the trigger to idle (`hooks/lib/trigger.ts`, the `command.finished` case) instead of leaving the run stuck in COMPACTING, and the held messages and wakes are gone; the next try waits for the next turn end, which is harmless while the session is idle. The full entry is in git history before this change. The number is kept so that references to entries 2 to 4 stay valid.
+Removed on 2026-12-19 (Alden): the v1.0.0 redesign removed the problem. A refused compaction command now returns the trigger to idle (`core/trigger.ts`, the `command.finished` case) instead of leaving the run stuck in COMPACTING, and the held messages and wakes are gone; the next try waits for the next turn end, which is harmless while the session is idle. The full entry is in git history before this change. The number is kept so that references to entries 2 to 4 stay valid.
 
 ## 2. Skills and files from before a handoff compaction are not restored after it
 
@@ -48,7 +48,7 @@ Built in v1.1.0 (2026-12-19): after a compaction the plugin's own trigger starte
 
 **The problem.** When the user runs `/auto-compact:thresholds` or `/auto-compact:pause`, the handoff written at the next plugin compaction can get the command wrong. It may say the command was not run, ask whether it should still be run, or credit the user's next message to the command. The next session might then ask the user a pointless question or run the command again. Nothing else is affected: pause, the thresholds and the trigger state live in the plugin, not in the handoff. **Low priority.**
 
-**The cause.** Both commands answer with `isTextDisplayOnly: true` (`hooks/register.ts`, the pause and thresholds `command.run` hooks). Claude Code's plugin types say such an answer "is drawn and kept, and goes in no request". So the model sees the user's command row but never the output the user saw, and the handoff writer has to guess. **[read]** The handoffs that mention the command say exactly that: no output was visible to them. **[observed]**
+**The cause.** Both commands answer with `isTextDisplayOnly: true` (`claude-code/register.ts`, the pause and thresholds `command.run` hooks). Claude Code's plugin types say such an answer "is drawn and kept, and goes in no request". So the model sees the user's command row but never the output the user saw, and the handoff writer has to guess. **[read]** The handoffs that mention the command say exactly that: no output was visible to them. **[observed]**
 
 **What was measured** (2026-12-19, Claude Code 2.1.353; scenario: run `/auto-compact:thresholds`, send one prompt, force a plugin compaction):
 - v1.1.0 as shipped: 2 of 7 handoffs misstated the command. The first Haiku run said "I have not run it". The one Sonnet run said the command was not run, and that its arguments asked for the file reads that were really the next prompt. The other 5 Haiku runs did not mention it. **[observed]**

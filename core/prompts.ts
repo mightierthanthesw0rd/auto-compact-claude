@@ -2,7 +2,7 @@
 //
 // Plain constants only: no functions, no logic, no imports. The L5 harness swaps these
 // templates per run, so nothing here may compute anything. Placeholders are replaced by
-// `buildHandoffPrompt` in hooks/lib/handoff.ts (see HANDOFF_PROMPT_PLACEHOLDERS).
+// `buildHandoffPrompt` in core/handoff.ts (see HANDOFF_PROMPT_PLACEHOLDERS).
 
 export const HANDOFF_PROMPT_PLACEHOLDERS = [
   'NOW',

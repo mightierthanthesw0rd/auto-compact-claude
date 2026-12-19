@@ -1,11 +1,11 @@
-// Task 2a (tests-first): tests for hooks/lib/prompts.ts against the locked v1.0.0 contract.
+// Task 2a (tests-first): tests for core/prompts.ts against the locked v1.0.0 contract.
 // Written before the modules exist; every assertion here is part of the contract the
 // implementation must satisfy.
 
 import { describe, expect, test } from 'bun:test'
-import { HANDOFF_PROMPT_PLACEHOLDERS, HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from '../hooks/lib/prompts'
-import { buildHandoffPrompt } from '../hooks/lib/handoff'
-import type { HandoffPromptInputs } from '../hooks/lib/handoff'
+import { HANDOFF_PROMPT_PLACEHOLDERS, HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from '../core/prompts'
+import { buildHandoffPrompt } from '../core/handoff'
+import type { HandoffPromptInputs } from '../core/handoff'
 
 const SAMPLE_INPUTS: HandoffPromptInputs = {
   now: '2026-12-17T12:00:00Z',

@@ -1,6 +1,6 @@
-// Commit 4c: host-adapter tests for hooks/register.ts (the v1.0.0 redesign).
+// Commit 4c: host-adapter tests for claude-code/register.ts (the v1.0.0 redesign).
 //
-// `hooks/register.ts` imports `{ atom, read, update }` from 'claude-code', a host-provided
+// `claude-code/register.ts` imports `{ atom, read, update }` from 'claude-code', a host-provided
 // virtual module with no copy on disk. Before importing the adapter we mock that module
 // with `mock.module` (a tiny Map-backed store keyed by `${plugin}:${key}`), then load the
 // adapter via a top-level `await import(...)` so the mock is always registered first.
@@ -46,7 +46,7 @@ mock.module('claude-code', () => ({
 }))
 
 const { register, PLUGIN_VERSION, PAUSE_COMMAND, THRESHOLDS_COMMAND, COMPACT_LAUNCH_DELAY_MS } = await import(
-  '../hooks/register'
+  '../claude-code/register'
 )
 
 // The hooks runtime provides `h` (the JSX factory) as a global; bun has no such

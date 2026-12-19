@@ -4,7 +4,7 @@
 #   bash lib.sh prepare <sha>            detached copy of a commit; prints the folder to use as PLUGIN_DIR
 #   bash lib.sh cleanup <sha>            remove that copy
 #   bash lib.sh spend                    show the spend total and the stop rule
-#   bash lib.sh archive-lib <sha> <dir>  copy hooks/lib and hooks/register.ts at <sha> into <dir> (what check.test.mjs reads)
+#   bash lib.sh archive-lib <sha> <dir>  copy core/ and claude-code/register.ts at <sha> into <dir> (what check.test.mjs reads)
 #
 # Needs: tmux, claude, git, python3, perl (all stock on this Mac), and bun to run the grader.
 # Writes nothing outside /private/tmp/ac-live-* and the spend tally in $HOME/.local/state/auto-compact-live/; ~/.claude is only read.
@@ -68,10 +68,16 @@ cleanup_src() { # cleanup_src <sha>
   git -C "$main" worktree remove --force "$dir" && echo "removed $dir"
 }
 
-archive_lib() { # archive_lib <sha> <dest>: hooks/lib at <sha>, for check.test.mjs (AC_LIB=<dest>/hooks/lib)
-  local sha=${1:?sha} dest=${2:?dest}
-  # hooks/register.ts comes along too: check.test.mjs reads the plugin's real toast texts from it
-  mkdir -p "$dest" && git -C "$(_main_repo)" archive "$sha" hooks/lib hooks/register.ts | tar -x -C "$dest" && echo "$dest/hooks/lib"
+archive_lib() { # archive_lib <sha> <dest>: core/ at <sha>, for check.test.mjs (AC_LIB=<dest>/core)
+  local sha=${1:?sha} dest=${2:?dest} main
+  main=$(_main_repo)
+  mkdir -p "$dest" || return 1
+  # claude-code/register.ts comes along too: check.test.mjs reads the plugin's real toast texts from it
+  if git -C "$main" cat-file -e "$sha:core" 2>/dev/null; then
+    git -C "$main" archive "$sha" core claude-code/register.ts | tar -x -C "$dest" && echo "$dest/core"
+  else # a commit from before the core/ move
+    git -C "$main" archive "$sha" hooks/lib hooks/register.ts | tar -x -C "$dest" && echo "$dest/hooks/lib"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------

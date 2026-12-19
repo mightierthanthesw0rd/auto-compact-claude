@@ -3,7 +3,7 @@
 //
 //   bun check.mjs <test-id> <run-dir>        e.g.  bun check.mjs L1a /private/tmp/ac-live-L1-a
 //
-// Run it with bun (not node): it imports hooks/lib/handoff.ts from the plugin copy under test, so the fixed
+// Run it with bun (not node): it imports core/handoff.ts from the plugin copy under test, so the fixed
 // message texts it looks for in the transcript are the ones the code produces, not copies. (Where handoff.ts
 // cannot be imported it falls back to a copy of those texts and says so with an INFO line.)
 //
@@ -16,7 +16,7 @@
 // (no FAIL, but at least one INCONCLUSIVE line: the run proved nothing about that behaviour), 64 = bad command line.
 // A FAIL always wins over an INCONCLUSIVE. Evidence cites log:<line> (debug.log) or row:<n> (transcript line number).
 //
-// The plugin's lines look like (schema: hooks/lib/log.ts):
+// The plugin's lines look like (schema: core/log.ts):
 //   [auto-compact] load=<id> event=<name> [call=<id>] k=v k=v      (no spaces in values; "-" is null)
 // The host may put its own prefix and a timestamp before them; the parser looks for "[auto-compact] load=".
 // The plugin never logs what the person typed, so nothing here asserts on typed text in the log; typed text is
@@ -265,7 +265,8 @@ export async function fixedTexts(ctx) {
   if (ctx._handoffLib !== undefined) return ctx._handoffLib
   const cands = [
     process.env.HANDOFF_TS,
-    ctx.facts.plugin_dir ? path.join(ctx.facts.plugin_dir, 'hooks/lib/handoff.ts') : null,
+    ctx.facts.plugin_dir ? path.join(ctx.facts.plugin_dir, 'core/handoff.ts') : null,
+    ctx.facts.plugin_dir ? path.join(ctx.facts.plugin_dir, 'hooks/lib/handoff.ts') : null, // layout before core/
     process.env.AC_LIB ? path.join(process.env.AC_LIB, 'handoff.ts') : null,
   ].filter(Boolean)
   const tried = []

@@ -1,12 +1,12 @@
-// Tests for hooks/lib/thresholds.ts: the text of /auto-compact:thresholds and of the
+// Tests for core/thresholds.ts: the text of /auto-compact:thresholds and of the
 // post-compaction notice.
 
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
-import { describeTriggerState, formatCompactNotice, formatThresholds } from '../hooks/lib/thresholds'
-import { DEFAULT_CONFIG, createInitialState, normalizeConfig } from '../hooks/lib/trigger'
-import type { TriggerState } from '../hooks/lib/trigger'
+import { describeTriggerState, formatCompactNotice, formatThresholds } from '../core/thresholds'
+import { DEFAULT_CONFIG, createInitialState, normalizeConfig } from '../core/trigger'
+import type { TriggerState } from '../core/trigger'
 
 const idle = (over: Partial<TriggerState> = {}): TriggerState => ({ ...createInitialState(), ...over })
 

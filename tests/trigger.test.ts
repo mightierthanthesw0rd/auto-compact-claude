@@ -1,11 +1,11 @@
-// Task 3a (tests-first): tests for hooks/lib/trigger.ts against the locked API contract.
+// Task 3a (tests-first): tests for core/trigger.ts against the locked API contract.
 // Written before the module exists; every assertion here is part of the contract the
 // implementation must satisfy. The module does not exist yet, so these tests fail on
 // import until implementation lands.
 
 import { describe, expect, test } from 'bun:test'
-import { DEFAULT_CONFIG, createInitialState, normalizeConfig, stepTrigger } from '../hooks/lib/trigger'
-import type { TriggerEffect, TriggerPhase, TriggerState } from '../hooks/lib/trigger'
+import { DEFAULT_CONFIG, createInitialState, normalizeConfig, stepTrigger } from '../core/trigger'
+import type { TriggerEffect, TriggerPhase, TriggerState } from '../core/trigger'
 
 // A fixed clock base so every nowMs assertion is deterministic.
 const T0 = 1_700_000_000_000

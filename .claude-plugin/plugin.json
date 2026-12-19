@@ -5,6 +5,8 @@
   "author": {
     "name": "Alden Penn"
   },
+  "hooks": "./claude-code/hooks.json",
+  "commands": "./claude-code/commands",
   "types": "./types/index.d.ts",
   "userConfig": {
     "softThreshold": {
