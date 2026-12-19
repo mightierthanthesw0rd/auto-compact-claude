@@ -10,7 +10,7 @@ auto-compact also runs in [OpenCode](https://opencode.ai) as a server plugin. It
 
 - **Details:** `opencode/README.md` (what it does, the options, how the size is measured, known limits).
 - **Install steps:** `INSTALL.html` (open it in a browser).
-- **OpenCode 2.6 or later is recommended.** 2.5.1 works, but the hard threshold acts one step late there, because the hook that runs before each step does not exist on 2.5.1.
+- **OpenCode 2.6 or later is recommended.** 2.5.1 works, but the hard threshold acts one step late there: 2.5.1 accepts the hook that runs before each step but never runs it, so the plugin has to wait for the step-ended event.
 - **Required:** set `"compaction": { "auto": false }` in your `opencode.json`. With OpenCode's own automatic compaction on, OpenCode calls the plugin in the middle of a turn and runs a full handoff in the background, even if it later discards the result.
 
 Everything below this section describes the Claude Code plugin.
