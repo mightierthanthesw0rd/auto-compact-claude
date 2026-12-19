@@ -16,8 +16,9 @@ const defaultMark = (value: number, def: number): string =>
   value === def ? '(default)' : `(default is ${group(def)})`
 
 // The trigger's state in words. Pause wins: it stops a new countdown or check from
-// starting, whatever the phase was when it was set.
-export function describeTriggerState(state: TriggerState): string {
+// starting, whatever the phase was when it was set. When idle, the reason it is not
+// acting is named: the loop guard, a backoff or a pending retry.
+export function describeTriggerState(state: TriggerState, config: TriggerConfig): string {
   if (state.paused) {
     return state.pauseReason === 'failures'
       ? `paused after ${state.consecutiveFailures} compaction failures (/auto-compact:pause to resume)`
@@ -31,16 +32,29 @@ export function describeTriggerState(state: TriggerState): string {
     case 'compacting':
       return 'compacting'
     case 'idle':
-      return state.backoff !== null
-        ? `backing off after a not-now check (next check within ${plural(state.backoff.turnsLeft, 'turn end', 'turn ends')})`
-        : 'idle'
+      if (state.loopGuard.armed) {
+        return state.loopGuard.baseline === null
+          ? 'idle; loop guard set — waits for the first turn end after the compaction'
+          : `idle; held by the loop guard until the context reaches ${group(state.loopGuard.baseline + config.loopGuardTokens)} tokens`
+      }
+      if (state.backoff !== null) {
+        return `backing off after a safety check that did not say safe (next check within ${plural(state.backoff.turnsLeft, 'turn end', 'turn ends')})`
+      }
+      if (state.retryWithoutCountdown) {
+        return 'idle; will retry a failed compaction at the next turn end at or above the soft threshold'
+      }
+      return 'idle'
   }
 }
 
-// How far the context is from a threshold.
-const distance = (tokens: number | null, threshold: number): string => {
+// How far the context is from a threshold. A passed threshold does not start a
+// compaction while the loop guard holds, and the text says so.
+const distance = (tokens: number | null, threshold: number, state: TriggerState, config: TriggerConfig): string => {
   if (tokens === null) return ''
-  return tokens >= threshold ? ' — passed' : ` — ${group(threshold - tokens)} to go`
+  if (tokens < threshold) return ` — ${group(threshold - tokens)} to go`
+  const guard = state.loopGuard
+  const held = guard.armed && (guard.baseline === null || tokens < guard.baseline + config.loopGuardTokens)
+  return held ? ' — passed (held by the loop guard)' : ' — passed'
 }
 
 export interface ThresholdsView {
@@ -60,13 +74,13 @@ export function formatThresholds(view: ThresholdsView): string {
   const lines: string[] = []
 
   lines.push(
-    `Auto-compact: context ${tokens === null ? 'size unknown' : `${group(tokens)} tokens`}; trigger ${describeTriggerState(state)}.`,
+    `Auto-compact: context ${tokens === null ? 'size unknown' : `${group(tokens)} tokens`}; trigger ${describeTriggerState(state, c)}.`,
   )
   lines.push(
-    `Soft threshold: ${group(c.softThreshold)} tokens ${defaultMark(c.softThreshold, d.softThreshold)}${distance(tokens, c.softThreshold)}`,
+    `Soft threshold: ${group(c.softThreshold)} tokens ${defaultMark(c.softThreshold, d.softThreshold)}${distance(tokens, c.softThreshold, state, c)}`,
   )
   lines.push(
-    `Hard threshold: ${group(c.hardThreshold)} tokens ${defaultMark(c.hardThreshold, d.hardThreshold)}${distance(tokens, c.hardThreshold)}`,
+    `Hard threshold: ${group(c.hardThreshold)} tokens ${defaultMark(c.hardThreshold, d.hardThreshold)}${distance(tokens, c.hardThreshold, state, c)}`,
   )
   lines.push(`Countdown: ${group(c.countdownSeconds)} s ${defaultMark(c.countdownSeconds, d.countdownSeconds)}`)
   lines.push(`Loop guard: ${group(c.loopGuardTokens)} tokens ${defaultMark(c.loopGuardTokens, d.loopGuardTokens)}`)

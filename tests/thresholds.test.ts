@@ -85,34 +85,87 @@ describe('formatThresholds', () => {
 })
 
 describe('describeTriggerState', () => {
+  const cfg = normalizeConfig({})
   test('idle', () => {
-    expect(describeTriggerState(idle())).toBe('idle')
+    expect(describeTriggerState(idle(), cfg)).toBe('idle')
   })
   test('counting down', () => {
-    expect(describeTriggerState(idle({ phase: 'countdown' }))).toBe('counting down to a compaction')
+    expect(describeTriggerState(idle({ phase: 'countdown' }), cfg)).toBe('counting down to a compaction')
   })
   test('checking', () => {
-    expect(describeTriggerState(idle({ phase: 'checking' }))).toBe('checking whether now is a good moment to compact')
+    expect(describeTriggerState(idle({ phase: 'checking' }), cfg)).toBe('checking whether now is a good moment to compact')
   })
   test('compacting', () => {
-    expect(describeTriggerState(idle({ phase: 'compacting' }))).toBe('compacting')
+    expect(describeTriggerState(idle({ phase: 'compacting' }), cfg)).toBe('compacting')
   })
   test('backing off, with the turn ends left', () => {
-    expect(describeTriggerState(idle({ backoff: { turnsLeft: 2, untilMs: 1 } }))).toBe(
-      'backing off after a not-now check (next check within 2 turn ends)',
+    expect(describeTriggerState(idle({ backoff: { turnsLeft: 2, untilMs: 1 } }), cfg)).toBe(
+      'backing off after a safety check that did not say safe (next check within 2 turn ends)',
     )
-    expect(describeTriggerState(idle({ backoff: { turnsLeft: 1, untilMs: 1 } }))).toBe(
-      'backing off after a not-now check (next check within 1 turn end)',
+    expect(describeTriggerState(idle({ backoff: { turnsLeft: 1, untilMs: 1 } }), cfg)).toBe(
+      'backing off after a safety check that did not say safe (next check within 1 turn end)',
     )
   })
   test('paused by the user, and paused after failures; pause wins over the phase', () => {
-    expect(describeTriggerState(idle({ paused: true, pauseReason: 'user' }))).toBe('paused (/auto-compact:pause to resume)')
-    expect(describeTriggerState(idle({ paused: true, pauseReason: 'failures', consecutiveFailures: 3 }))).toBe(
+    expect(describeTriggerState(idle({ paused: true, pauseReason: 'user' }), cfg)).toBe('paused (/auto-compact:pause to resume)')
+    expect(describeTriggerState(idle({ paused: true, pauseReason: 'failures', consecutiveFailures: 3 }), cfg)).toBe(
       'paused after 3 compaction failures (/auto-compact:pause to resume)',
     )
-    expect(describeTriggerState(idle({ paused: true, pauseReason: 'user', phase: 'compacting' }))).toContain('paused')
+    expect(describeTriggerState(idle({ paused: true, pauseReason: 'user', phase: 'compacting' }), cfg)).toContain('paused')
+  })
+  test('loop guard set, before its baseline is known', () => {
+    expect(describeTriggerState(idle({ loopGuard: { armed: true, baseline: null } }), cfg)).toBe(
+      'idle; loop guard set — waits for the first turn end after the compaction',
+    )
+  })
+  test('loop guard holding: names the context size that releases it (baseline + loopGuardTokens)', () => {
+    const state = idle({ loopGuard: { armed: true, baseline: 60_000 } })
+    expect(describeTriggerState(state, normalizeConfig({ loopGuardTokens: 40_000 }))).toBe(
+      'idle; held by the loop guard until the context reaches 100,000 tokens',
+    )
+  })
+  test('a failed compaction waiting for its retry', () => {
+    expect(describeTriggerState(idle({ retryWithoutCountdown: true }), cfg)).toBe(
+      'idle; will retry a failed compaction at the next turn end at or above the soft threshold',
+    )
   })
 })
+
+describe('formatThresholds with the loop guard armed', () => {
+  test('baseline not set yet: both passed thresholds are marked as held', () => {
+    const text = formatThresholds({
+      config: normalizeConfig({}),
+      tokens: 400_000,
+      state: idle({ loopGuard: { armed: true, baseline: null } }),
+    })
+    expect(text.split('\n').slice(0, 3)).toEqual([
+      'Auto-compact: context 400,000 tokens; trigger idle; loop guard set — waits for the first turn end after the compaction.',
+      'Soft threshold: 200,000 tokens (default) — passed (held by the loop guard)',
+      'Hard threshold: 350,000 tokens (default) — passed (held by the loop guard)',
+    ])
+  })
+  test('baseline set: held below baseline + loopGuardTokens, plain "passed" once past it', () => {
+    const state = idle({ loopGuard: { armed: true, baseline: 220_000 } })
+    const held = formatThresholds({ config: normalizeConfig({}), tokens: 260_000, state })
+    expect(held.split('\n').slice(0, 3)).toEqual([
+      'Auto-compact: context 260,000 tokens; trigger idle; held by the loop guard until the context reaches 270,000 tokens.',
+      'Soft threshold: 200,000 tokens (default) — passed (held by the loop guard)',
+      'Hard threshold: 350,000 tokens (default) — 90,000 to go',
+    ])
+    const released = formatThresholds({ config: normalizeConfig({}), tokens: 270_000, state })
+    expect(released).toContain('Soft threshold: 200,000 tokens (default) — passed\n')
+    expect(released).not.toContain('held by the loop guard) ')
+  })
+  test('a threshold not yet reached keeps its distance while the guard is armed', () => {
+    const text = formatThresholds({
+      config: normalizeConfig({}),
+      tokens: 30_000,
+      state: idle({ loopGuard: { armed: true, baseline: 30_000 } }),
+    })
+    expect(text).toContain('Soft threshold: 200,000 tokens (default) — 170,000 to go')
+  })
+})
+
 
 describe('formatCompactNotice', () => {
   test('names the size in thousands, rounded like the countdown banner, and where to see settings', () => {

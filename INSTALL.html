@@ -73,7 +73,7 @@
 <main>
 
 <h1>auto-compact</h1>
-<p class="lead">This guide covers installing the plugin, changing its settings, watching a compaction happen, and troubleshooting. Plugin version 1.0.0. It was tested on Claude Code 2.1.352 on macOS, in the terminal.</p>
+<p class="lead">This guide covers installing the plugin, changing its settings, watching a compaction happen, and troubleshooting. Plugin version 1.1.0. It was tested on Claude Code 2.1.352 on macOS, in the terminal.</p>
 
 <nav class="toc">
   <strong>Contents</strong>
@@ -211,7 +211,7 @@
   <li>In a second terminal, look for the plugin's load line:
 <pre><code>grep 'event=load' ~/auto-compact-debug.log</code></pre></li>
   <li>You should see one line like this one. It shows the settings in effect, after defaults are applied:
-<pre><code>[auto-compact] load=3f9a event=load version=1.0.0 root=/path/to/auto-compact-claude surface=terminal soft=200000 hard=350000 retryTurns=3 retryMinutes=5 countdownSeconds=20 loopGuard=50000</code></pre></li>
+<pre><code>[auto-compact] load=3f9a event=load version=1.1.0 root=/path/to/auto-compact-claude surface=terminal soft=200000 hard=350000 retryTurns=3 retryMinutes=5 countdownSeconds=20 loopGuard=50000</code></pre></li>
 </ol>
 <div class="ok"><strong>To test it without waiting for 200k tokens,</strong> type <code>/compact</code>. The band above the prompt shows <code>auto-compact: writing the handoff…</code> while a fork writes the handoff, then the context is replaced. The first message of the new context starts with <code>[auto-compact] handoff written at …</code> — that is the handoff and the session rules. The files are saved in the <code>auto-compact</code> folder of the session's scratchpad.</div>
 
@@ -232,6 +232,8 @@
 
 <h3 id="config-steps">4.2 Step by step: change a setting</h3>
 <p>Example: move the soft threshold to 250000 and shorten the countdown to 10 seconds.</p>
+<div class="note"><strong>The quick way: <code>/config</code>.</strong> In a session, run <code>/config</code> and search for &ldquo;auto-compact&rdquo;. The six options are listed with their current values; edit one and choose Save, and Claude Code writes it to your user settings file for you. <code>/auto-compact:thresholds</code> then shows the values in effect. The steps below do the same by editing the file by hand.</div>
+<div class="note"><strong>A change reloads the plugin in every open session.</strong> A change to these options, whether made in <code>/config</code> or in the settings file, reloads the plugin in every Claude Code session that is open, and a reload starts the plugin's state from scratch. It resumes a paused auto-compact, and it clears the loop guard, any not-now wait, a running countdown, the count of compaction failures and the notice described in <a href="#walkthrough">section 5</a>. Nothing is carried across a reload.</div>
 <ol class="steps">
   <li><strong>Open your user settings file</strong>, <code>~/.claude/settings.json</code>, in a text editor. If the file doesn't exist, create it with <code>{}</code> as its only content.</li>
   <li><strong>Add a <code>pluginConfigs</code> block.</strong> The key must be exactly <code>auto-compact@auto-compact-claude</code> (plugin name @ marketplace name). If the file already has other settings, add <code>pluginConfigs</code> beside them and keep the JSON valid (commas between entries, no trailing comma):
@@ -246,9 +248,9 @@
   }
 }</code></pre>
   You only need to list the options you are changing. Any option you leave out keeps its default.</li>
-  <li><strong>Save the file and start a new session.</strong> The plugin reads its options when it loads, so a session that is already open keeps the old values.</li>
-  <li><strong>Check the new values</strong> in the load line, as in <a href="#verify">section 3</a>:
-<pre><code>[auto-compact] load=... event=load version=1.0.0 ... soft=250000 hard=350000 retryTurns=3 retryMinutes=5 countdownSeconds=10 loopGuard=50000</code></pre>
+  <li><strong>Save the file.</strong> Open sessions reload the plugin and pick up the new values at once; there is no need to start a new session. (Settings are read when the plugin loads, and the reload is a load.)</li>
+  <li><strong>Check the new values</strong> with <code>/auto-compact:thresholds</code>, or in the load line, as in <a href="#verify">section 3</a> (a reload writes a new load line):
+<pre><code>[auto-compact] load=... event=load version=1.1.0 ... soft=250000 hard=350000 retryTurns=3 retryMinutes=5 countdownSeconds=10 loopGuard=50000</code></pre>
   If the load line still shows the old value, see <a href="#p-config">"A setting has no effect"</a>.</li>
 </ol>
 <div class="note"><strong>Running the plugin with <code>--plugin-dir</code>?</strong> A copy loaded with <code>claude --plugin-dir &lt;folder&gt;</code> reads a different key: <code>pluginConfigs["auto-compact@inline"].options</code>. You can also put the settings in a separate file and pass it with <code>--settings &lt;file&gt;</code>. The live tests in <code>tests/live/</code> do this.</div>
@@ -272,6 +274,7 @@
   <li><strong>The compaction runs.</strong> At the hard threshold, any backoff is skipped and once the countdown ends the safety check is skipped too — compaction runs straight away. The plugin runs Claude Code's <code>/compact</code>; the plugin's hook takes over. The band shows <code>auto-compact: writing the handoff…</code>. Log: <code>event=compact.entry ... path=fork</code>.</li>
   <li><strong>The fork writes the handoff.</strong> Older files rotate (<code>handoff.prev1.md</code>, <code>prev2</code>, <code>prev3</code>), and <code>handoff.md</code> and <code>session-rules.md</code> are saved to the <code>auto-compact</code> folder of the session's scratchpad. Log: <code>event=compact.files rotation=skipped handoff=ok rules=written</code> — this is the session's first compaction, so there is no prior file to rotate; later compactions log <code>rotation=ok</code>.</li>
   <li><strong>The context is replaced.</strong> The built-in summarizer does not run. The new context starts with one <code>[auto-compact]</code> message carrying the handoff and the rules inline, plus the file paths and the transcript path. Mid-turn, the unanswered tool call and its results follow the handoff, verbatim. Log: <code>event=compact.return kind=handoff</code>.</li>
+  <li><strong>A notice shows above the prompt.</strong> When the plugin's own trigger started the compaction and its handoff stood, the band above the prompt shows one row: <code>auto-compact: compacted at 312k tokens; handoff saved (/auto-compact:thresholds for settings)</code> (the figure is the context size the trigger decided on). It is a row in the band, not a toast. It goes away when your next turn starts, when any later compaction begins, on <code>/clear</code> or <code>/resume</code>, or on a plugin reload. A typed <code>/compact</code>, Claude Code's own auto-compaction and a fallback to the built-in summary show no notice.</li>
   <li><strong>Messages you type during the compaction are not held.</strong> Claude Code queues them natively and delivers them after the compaction finishes. The plugin holds nothing and restores nothing to your prompt box.</li>
   <li><strong>Claude carries on only with what you approved.</strong> Approved work continues when something prompts Claude: your next message, or a background job finishing. Anything you did not approve waits for you.</li>
 </ol>
@@ -280,6 +283,7 @@
 <h2 id="commands">6. Commands</h2>
 <ul>
   <li><code>/auto-compact:pause</code> pauses or resumes the plugin's own trigger, replying <code>Auto-compact paused</code> or <code>Auto-compact resumed</code>. The pause stops only that trigger: a typed <code>/compact</code> and Claude Code's own auto-compaction still compact, and still write handoffs. While paused, the band above the prompt says so (<code>auto-compact: paused (/auto-compact:pause to resume)</code>); a pause after repeated compaction failures names the count. <code>/clear</code> and <code>/resume</code> unpause and reset the trigger. A pause does not survive a new session or a plugin reload.</li>
+  <li><code>/auto-compact:thresholds</code> shows the six options in effect (each marked <code>(default)</code> when it equals the default), the current context size and how far it is from the soft and hard thresholds, and the trigger's state: idle (and, when idle, whether the loop guard is holding it or a failed compaction is waiting to retry), counting down, checking, compacting, backing off, or paused. It warns when <code>hardThreshold</code> is at or below <code>softThreshold</code>. It takes no arguments and changes nothing; change values in <code>/config</code> (<a href="#config-steps">section 4.2</a>). Where a screen is attached it answers without a model turn.</li>
   <li><code>/compact [focus]</code> is Claude Code's own command; with this plugin loaded, the compaction it runs writes a handoff first. The optional focus text tells the handoff what to keep in view, for example <code>/compact keep the API migration plan</code>.</li>
 </ul>
 
@@ -298,7 +302,7 @@
 <ul>
   <li><a href="#p-noload">The plugin does not load</a>: no load line in the debug log, and <code>/compact</code> writes no handoff.</li>
   <li><a href="#p-twice">Two copies of the plugin load in one session</a>.</li>
-  <li><a href="#p-config">A setting has no effect</a>: wrong settings key, a bad value, or a session that was already open.</li>
+  <li><a href="#p-config">A setting has no effect</a>: wrong settings key, a bad value, or options the plugin did not find.</li>
   <li><a href="#p-countdown">The countdown keeps getting cancelled</a> because you start a new turn during it.</li>
   <li><a href="#p-notnow">The safety check keeps answering &ldquo;not now&rdquo;</a>, and the compaction keeps getting put off.</li>
   <li><a href="#p-fallback">The handoff fails, times out, or is unusable</a>, and the built-in summary runs instead.</li>
@@ -315,7 +319,7 @@
 <pre><code>grep '\[auto-compact\]' &lt;path&gt;                       # everything the plugin did
 grep '\[auto-compact\]' &lt;path&gt; | grep -E 'event=(load|trigger\.state|compact\.return)'   # the key steps</code></pre>
 <p>Every plugin message reads <code>[auto-compact] load=&lt;loadId&gt; event=&lt;eventName&gt;</code>, after Claude Code's own timestamp and <code>[DEBUG]</code> prefix — so an anchored grep (<code>^\[auto-compact\]</code>) will not match; the greps above are unanchored and work. <code>load=</code> names one load of the plugin (one session), and lines for a single compaction also carry <code>call=&lt;callId&gt;</code>. The key events: <code>event=load</code> (the settings in effect), <code>event=trigger.state</code> (the trigger's moves), <code>event=trigger.check.end</code> (the safety check's verdict), <code>event=compact.entry</code>, <code>event=compact.fork</code>, <code>event=compact.files</code> and <code>event=compact.return</code> (one compaction, start to finish). Counts appear as <code>ctx=</code>, <code>out=</code> and <code>loopGuard=</code>: the host's log scrubber redacts any <code>key=value</code> whose key contains &ldquo;token&rdquo;, so the plugin's keys avoid it. Your prompt text is never logged.</p>
-<p><strong>Toasts.</strong> The plugin shows exactly three: the handoff files could not be saved; the handoff failed and the built-in compaction was used; and the trigger paused after three compaction failures. Exact wording is given for each problem below.</p>
+<p><strong>Toasts.</strong> The plugin shows exactly three: the handoff files could not be saved; the handoff failed and the built-in compaction was used; and the trigger paused after three compaction failures. Exact wording is given for each problem below. The notice after a compaction is not a toast: it is a row in the band above the prompt.</p>
 <p><strong>The handoff folder.</strong> <code>&lt;session scratchpad&gt;/auto-compact/</code>, holding <code>handoff.md</code>, <code>session-rules.md</code> and the older snapshots. On macOS, newer sessions put the scratchpad at <code>/private/tmp/claude-&lt;uid&gt;/s/&lt;digits&gt;/scratchpad</code>; older sessions use <code>/private/tmp/claude-&lt;uid&gt;/&lt;mangled&gt;/&lt;session&gt;/scratchpad</code>. Either way, <code>ls &lt;scratchpad&gt;/auto-compact/</code> shows what is there.</p>
 <p><strong>The transcript.</strong> <code>~/.claude/projects/&lt;project folder with / replaced by -&gt;/&lt;session id&gt;.jsonl</code>. It holds every message, including the full <code>[auto-compact]</code> message after a compaction.</p>
 <p><strong>The live tests.</strong> <code>tests/live/README.md</code> drives real Claude Code sessions in tmux (<code>L1.sh</code>, <code>L2.sh</code>, <code>L3.sh</code>, <code>L6.sh</code>, graded by <code>check.mjs</code>). They cost real money; read the spend guard there first.</p>
@@ -344,8 +348,8 @@ grep '\[auto-compact\]' &lt;path&gt; | grep -E 'event=(load|trigger\.state|compa
 <h3>A setting has no effect</h3>
 <dl>
   <dt>Signs</dt><dd>The countdown appears at the old size, or a threshold fires at the old value.</dd>
-  <dt>Diagnose</dt><dd>Compare the load line's <code>soft= hard= retryTurns= retryMinutes= countdownSeconds= loopGuard=</code> values with your settings file. If they show the defaults, the plugin did not find your settings. The usual causes are a wrong key (<code>@auto-compact-claude</code> for an install, <code>@inline</code> for <code>--plugin-dir</code>), the options not nested under <code>"options"</code>, invalid JSON, or the value written as a string (<code>"250000"</code> instead of <code>250000</code>). If one value shows its default while the others changed, that value was out of range (below 1, or below 0 for <code>countdownSeconds</code>).</dd>
-  <dt>Fix</dt><dd>Correct the file (<a href="#config-steps">section 4.2</a>) and start a new session. Settings are read only when the plugin loads.</dd>
+  <dt>Diagnose</dt><dd>Run <code>/auto-compact:thresholds</code>: it shows the values in effect, and anything marked <code>(default)</code> is a value the plugin did not take from your settings. The load line's <code>soft= hard= retryTurns= retryMinutes= countdownSeconds= loopGuard=</code> values show the same. If they show the defaults, the plugin did not find your settings. The usual causes are a wrong key (<code>@auto-compact-claude</code> for an install, <code>@inline</code> for <code>--plugin-dir</code>), the options not nested under <code>"options"</code>, invalid JSON, or the value written as a string (<code>"250000"</code> instead of <code>250000</code>). If one value shows its default while the others changed, that value was out of range (below 1, or below 0 for <code>countdownSeconds</code>).</dd>
+  <dt>Fix</dt><dd>Correct the settings (<a href="#config-steps">section 4.2</a>), preferably in <code>/config</code>. A change reloads the plugin in every open session, so no new session is needed; then run <code>/auto-compact:thresholds</code> to check the values. Remember that a reload resets a pause, the loop guard, any not-now wait, a running countdown and the failure count.</dd>
 </dl>
 </div>
 
@@ -416,7 +420,7 @@ grep '\[auto-compact\]' &lt;path&gt; | grep -E 'event=(load|trigger\.state|compa
 <h3>Nothing happens in <code>claude -p</code> or an SDK script</h3>
 <dl>
   <dt>Signs</dt><dd>A compaction in a scripted or SDK session runs with the built-in summarizer; no handoff is written.</dd>
-  <dt>Diagnose</dt><dd>On purpose: the plugin does nothing where no screen is attached, because nobody would see the handoff. The log shows <code>event=compact.entry ... path=no-surface-passthrough</code>. Claude Code Desktop is different: it attaches a screen, so the plugin runs there — though v1.0.0's plugin-run auto-trigger has not yet been live-tested on Desktop (live run L4 is pending). Desktop has no documented debug file, so problems there are harder to diagnose.</dd>
+  <dt>Diagnose</dt><dd>On purpose: the plugin does nothing where no screen is attached, because nobody would see the handoff. The log shows <code>event=compact.entry ... path=no-surface-passthrough</code>. Claude Code Desktop is different: it attaches a screen, so the plugin runs there — its plugin-run auto-trigger was live-tested there on 2026-12-18 (live run L4 passed), and Desktop draws the band above the prompt, so the notice shows there as in the terminal. Desktop has no documented debug file, so problems there are harder to diagnose.</dd>
   <dt>Fix</dt><dd>None needed for scripts. To diagnose a problem, use the CLI with the debug flags. <code>claude --desktop</code> also accepts them, but this is untested.</dd>
 </dl>
 </div>

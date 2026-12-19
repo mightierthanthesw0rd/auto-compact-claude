@@ -76,11 +76,10 @@ let compactCallSeq = 0
 let ownCompactActive = false
 let ownCompactSawCompaction = false
 let ownCompactAborted = false
-// Set only where the plugin's own handoff stood (not on a fallback or a no-surface
-// pass-through, which also set ownCompactSawCompaction): whether its file was saved.
-let ownCompactHandoff: { saved: boolean } | null = null
+// The context size the trigger decided on when it launched the plugin's own compaction,
+// for the notice (null when no own compaction is running).
+let ownCompactDecidedTokens: number | null = null
 let triggerBannerText: string | null = null
-let noticeShown = false
 
 let triggerState: TriggerState = createInitialState()
 let countdownTimer: Timer | null = null
@@ -148,10 +147,13 @@ async function setNotice($: Api, text: string | null): Promise<void> {
   }
 }
 
+// Reads the atom rather than a module flag: the atom survives a hot reload and the
+// module's variables do not, so a notice written before a reload is still cleared.
 async function clearNotice($: Api): Promise<void> {
-  if (noticeShown) {
-    noticeShown = false
-    await setNotice($, null)
+  try {
+    if ((await read($, noticeAtom)) !== null) await setNotice($, null)
+  } catch {
+    // UI state updates are best-effort.
   }
 }
 
@@ -365,9 +367,7 @@ async function runCompactCommand($: Api): Promise<void> {
   ownCompactActive = true
   ownCompactSawCompaction = false
   ownCompactAborted = false
-  ownCompactHandoff = null
-  // The context size the trigger decided on, for the notice.
-  const decidedTokens = triggerState.lastTokens
+  ownCompactDecidedTokens = triggerState.lastTokens
   let refused = false
   let detail: string | undefined
   try {
@@ -383,15 +383,13 @@ async function runCompactCommand($: Api): Promise<void> {
     detail = errMsg(err)
   } finally {
     ownCompactActive = false
+    ownCompactDecidedTokens = null
   }
 
   const compacted = ownCompactSawCompaction
   const aborted = ownCompactAborted
-  // Assigned inside session.compact while the command ran; the cast undoes the null narrowing above.
-  const handoff = ownCompactHandoff as { saved: boolean } | null
   ownCompactSawCompaction = false
   ownCompactAborted = false
-  ownCompactHandoff = null
 
   if (compacted) {
     debug($, () =>
@@ -401,12 +399,6 @@ async function runCompactCommand($: Api): Promise<void> {
       }),
     )
     await dispatchTrigger($, { type: 'command.finished', compacted: true, refused: false })
-    // Tell the person only when the plugin's own handoff stood: a fallback to the
-    // built-in summary already shows its own toast.
-    if (handoff !== null) {
-      noticeShown = true
-      await setNotice($, formatCompactNotice(decidedTokens, handoff.saved))
-    }
     return
   }
 
@@ -717,6 +709,10 @@ async function handleSessionCompact(
   const precompute = e.trigger === 'precompute'
   const present = await active($)
 
+  // Every compaction of the main conversation (typed /compact included) starts by
+  // clearing the notice, so the band never describes an earlier compaction.
+  if (!hasAgent && !precompute) await clearNotice($)
+
   if (hasAgent) {
     debug($, () =>
       formatCompactEntryLine(loadId, callId, {
@@ -1001,10 +997,7 @@ async function handleSessionCompact(
         })
         const out: SessionMessage[] = [handoffMsg, ...trailing.midTurnSuffix]
         if (e.trigger === 'auto') perTurnCompactions += 1
-        if (ownCompactActive) {
-          ownCompactSawCompaction = true
-          ownCompactHandoff = { saved: persisted.handoffSaved }
-        }
+        if (ownCompactActive) ownCompactSawCompaction = true
         cancelCompactDelaySilent()
         await dispatchTrigger($, { type: 'compact.completed' })
         debug($, () =>
@@ -1015,6 +1008,13 @@ async function handleSessionCompact(
             pointerAdded: false,
           }),
         )
+        // The notice is set here, as the last step before the handoff is returned, and
+        // only when the plugin's own trigger started this compaction: nothing after this
+        // point can still fall back to the built-in summary, and a queued prompt's
+        // turn.start cannot arrive before it.
+        if (ownCompactActive) {
+          await setNotice($, formatCompactNotice(ownCompactDecidedTokens, persisted.handoffSaved))
+        }
         return { messages: out }
       }
     }
@@ -1042,9 +1042,8 @@ export const register: Register = (on, options) => {
   ownCompactActive = false
   ownCompactSawCompaction = false
   ownCompactAborted = false
-  ownCompactHandoff = null
+  ownCompactDecidedTokens = null
   triggerBannerText = null
-  noticeShown = false
   triggerState = createInitialState()
 
   on('session.start', async ($, e, next) => {

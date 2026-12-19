@@ -1489,14 +1489,60 @@ describe('notice after a compaction the plugin started', () => {
     expect(h.toasts).toHaveLength(0)
   })
 
+  test('is already set when the handoff is returned, before the compact command resolves', async () => {
+    const h = await setup()
+    let seenInsideCommand: unknown = 'unset'
+    h.commandBehavior = async () => {
+      await h.fireCompact({ trigger: 'manual', messages: TURN_END_MESSAGES })
+      seenInsideCommand = noticeAtomValue()
+      return { exitCode: 0, text: 'Compacted.' }
+    }
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    expect(seenInsideCommand).toBe(NOTICE)
+  })
+
+  test('a typed /compact clears the notice of an earlier plugin compaction', async () => {
+    const h = await setup()
+    ownCompaction(h)
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    expect(noticeAtomValue()).toBe(NOTICE)
+    await h.fireCompact({ trigger: 'manual', messages: TURN_END_MESSAGES })
+    expect(noticeAtomValue()).toBeNull()
+    expect(await bandTexts(h)).toEqual([])
+  })
+
+  test('a typed /compact that falls back also clears it; a subagent compaction leaves it', async () => {
+    const h = await setup()
+    ownCompaction(h)
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    await h.fireCompact({ trigger: 'auto', agentId: 'agent-1', messages: TURN_END_MESSAGES })
+    expect(noticeAtomValue()).toBe(NOTICE)
+    h.forkImpl = async () => ({ isAnswered: false, reason: 'empty-reply', usage: ZERO_USAGE })
+    await h.fireCompact({ trigger: 'manual', messages: TURN_END_MESSAGES })
+    expect(noticeAtomValue()).toBeNull()
+  })
+
+  test('a main-agent turn start clears a notice written before a reload (atom set, fresh module state)', async () => {
+    const h = createHarness()
+    h.register()
+    atomStore.set('auto-compact:notice', NOTICE)
+    await h.fire('turn.start', { text: 'next', turnId: 't1' })
+    expect(noticeAtomValue()).toBeNull()
+  })
+
   test('the token figure is the size the trigger decided on, rounded like the countdown banner', async () => {
     const h = createHarness()
     h.usageTokens = 312_600
     h.register({ countdownSeconds: 0, hardThreshold: 300_000 })
     await startSession(h)
-    ownCompaction(h)
+    h.commandBehavior = async () => {
+      // The context shrinks before the handoff is written; the notice must not read live usage.
+      h.usageTokens = 40_000
+      await h.fireCompact({ trigger: 'manual', messages: TURN_END_MESSAGES })
+      return { exitCode: 0, text: 'Compacted.' }
+    }
     await runTrigger(h, /event=trigger\.command .*result=ran/)
-    // The context shrinks during the compaction; the notice still names the size that triggered it.
+    // The notice still names the size that triggered the compaction.
     expect(noticeAtomValue()).toBe(
       'auto-compact: compacted at 313k tokens; handoff saved (/auto-compact:thresholds for settings)',
     )
