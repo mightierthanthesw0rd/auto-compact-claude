@@ -43,6 +43,7 @@ import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from '../core/p
 import { formatCompactNotice, formatThresholds } from '../core/thresholds'
 import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from '../core/trigger'
 import { createInitialState, normalizeConfig, stepTrigger } from '../core/trigger'
+import { CHANGE_VALUE_HINT, INSTRUCTIONS_FILE } from './text'
 
 // Host adapter for the auto-compact plugin (v1.0.0 redesign).
 //
@@ -860,6 +861,7 @@ async function handleSessionCompact(
       unseenTruncated: trailing.unseenTruncated,
       sessionRules: existingRules,
       git: git.text,
+      instructionsFile: INSTRUCTIONS_FILE,
     })
 
     let handoffTimeoutMs = HANDOFF_TIMEOUT_MS
@@ -1170,7 +1172,7 @@ export const register: Register = (on, options) => {
     } catch {
       tokens = null
     }
-    return { isTextDisplayOnly: true, text: formatThresholds({ config: cfg, tokens, state: triggerState }) }
+    return { isTextDisplayOnly: true, text: formatThresholds({ config: cfg, tokens, state: triggerState, changeHint: CHANGE_VALUE_HINT }) }
   })
 
   on('session.end', async ($, e, next) => {

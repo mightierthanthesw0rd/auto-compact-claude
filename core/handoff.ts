@@ -196,6 +196,8 @@ export interface HandoffPromptInputs {
   unseenTruncated?: boolean
   sessionRules: string
   git: string
+  // File name the prompt uses for the host's instructions file: "CLAUDE.md" on Claude Code.
+  instructionsFile: string
 }
 
 // Replaces every {{NAME}} placeholder in an arbitrary template (the L5 harness swaps the
@@ -223,6 +225,7 @@ export function buildHandoffPrompt(template: string, inputs: HandoffPromptInputs
     UNSEEN_BLOCK: unseenBlock,
     SESSION_RULES: inputs.sessionRules,
     GIT: inputs.git,
+    INSTRUCTIONS_FILE: inputs.instructionsFile,
   }
   return template.replace(/\{\{(\w+)\}\}/g, (_match, name: string) => {
     if (!Object.prototype.hasOwnProperty.call(replacements, name)) {

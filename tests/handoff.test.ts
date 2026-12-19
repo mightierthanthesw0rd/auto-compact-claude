@@ -177,7 +177,7 @@ describe('buildHandoffPrompt', () => {
   const FULL_TEMPLATE =
     'NOW={{NOW}}|TOKENS={{TOKENS}}|TRIGGER={{TRIGGER}}|' +
     'F_START{{FOCUS_BLOCK}}F_END|U_START{{UNSEEN_BLOCK}}U_END|' +
-    'RULES={{SESSION_RULES}}|GIT={{GIT}}'
+    'RULES={{SESSION_RULES}}|GIT={{GIT}}|FILE={{INSTRUCTIONS_FILE}}'
 
   const baseInputs: HandoffPromptInputs = {
     now: '2026-12-17T12:00:00Z',
@@ -185,6 +185,7 @@ describe('buildHandoffPrompt', () => {
     trigger: 'auto',
     sessionRules: 'RuleSentinel-7f: no force pushes',
     git: 'GitSentinel-7f: clean tree',
+    instructionsFile: 'CLAUDE.md',
   }
 
   const between = (s: string, a: string, b: string): string => {
