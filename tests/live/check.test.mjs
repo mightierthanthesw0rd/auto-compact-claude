@@ -1,9 +1,9 @@
 // Tests for check.mjs. Run with bun:  AC_LIB=<dir holding log.ts and handoff.ts> bun test <this folder>
 //
-// The fixture logs are built with the plugin's real formatters (hooks/lib/log.ts), so a change to the debug-line
+// The fixture logs are built with the plugin's real formatters (core/log.ts), so a change to the debug-line
 // schema breaks these tests. The fixed message texts the transcript checks look for come from the real
-// hooks/lib/handoff.ts. Where is that code? AC_LIB names the folder (bash lib.sh archive-lib <sha> <dir> makes one
-// from a commit; inside the plugin repo at tests/live/ the default ../../hooks/lib is used).
+// core/handoff.ts. Where is that code? AC_LIB names the folder (bash lib.sh archive-lib <sha> <dir> makes one
+// from a commit; inside the plugin repo at tests/live/ the default ../../core is used).
 import { afterAll, describe, expect, test } from 'bun:test'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { parseDebugLog, loadRun, runChecks, formatResult, findSequence, configuredRetryTurns, compactionReset, summarize, TOAST_RE, hostCommandLines } from './check.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const LIB = [process.env.AC_LIB, path.resolve(here, '../../hooks/lib')].filter(Boolean).find((d) => fs.existsSync(path.join(d, 'log.ts')))
+const LIB = [process.env.AC_LIB, path.resolve(here, '../../core')].filter(Boolean).find((d) => fs.existsSync(path.join(d, 'log.ts')))
 if (!LIB) throw new Error('check.test.mjs: set AC_LIB to a folder holding log.ts and handoff.ts (bash lib.sh archive-lib <sha> <dir>)')
 process.env.AC_LIB = LIB
 const F = await import(path.join(LIB, 'log.ts'))
@@ -721,7 +721,7 @@ describe('toasts (I1)', () => {
   })
   // The drift guard: every text the plugin passes to safeToast is read out of register.ts and must match TOAST_RE, so a reworded
   // toast breaks this test instead of silently blinding the "no toast" checks.
-  const REGISTER = [path.resolve(LIB, '../register.ts')].find((f) => fs.existsSync(f))
+  const REGISTER = [path.resolve(LIB, '../claude-code/register.ts'), path.resolve(LIB, '../register.ts')].find((f) => fs.existsSync(f))
   test.skipIf(!REGISTER)('every safeToast text in register.ts matches TOAST_RE, and the fixtures here are built from the same template', () => {
     const src = fs.readFileSync(REGISTER, 'utf8')
     const calls = [...src.matchAll(/safeToast\(\$, (`[^`]*`|'[^']*')\)/g)].map((m) => m[1].slice(1, -1))

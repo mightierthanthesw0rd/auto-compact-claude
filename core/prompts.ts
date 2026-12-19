@@ -2,7 +2,7 @@
 //
 // Plain constants only: no functions, no logic, no imports. The L5 harness swaps these
 // templates per run, so nothing here may compute anything. Placeholders are replaced by
-// `buildHandoffPrompt` in hooks/lib/handoff.ts (see HANDOFF_PROMPT_PLACEHOLDERS).
+// `buildHandoffPrompt` in core/handoff.ts (see HANDOFF_PROMPT_PLACEHOLDERS).
 
 export const HANDOFF_PROMPT_PLACEHOLDERS = [
   'NOW',
@@ -12,11 +12,12 @@ export const HANDOFF_PROMPT_PLACEHOLDERS = [
   'UNSEEN_BLOCK',
   'SESSION_RULES',
   'GIT',
+  'INSTRUCTIONS_FILE',
 ] as const
 
 export const HANDOFF_PROMPT_TEMPLATE: string = `This session is about to be compacted. The session that continues will start from what you write now, plus the files on disk and the system prompt; the rest of this conversation will be gone. You have no tools in this reply; write plain text.
 
-Write it for a session that has none of this conversation. It must be able to carry on the work without asking the user again, and without trusting anything you cannot back up. A confident wrong handoff is worse than an honest gap, so if the conversation does not establish a fact, mark it \`[unverified]\`; leave it out only if nothing in the handoff depends on it. Do not invent a go-ahead: only the user's own explicit words are one, and a proposal of yours is not one until the user approves it. A go-ahead the user gave still stands after compaction, for the work it covers, until the user withdraws it. Never propose edits to a CLAUDE.md as done; flag a wanted change under Awaiting User. No padding; omit empty blocks.
+Write it for a session that has none of this conversation. It must be able to carry on the work without asking the user again, and without trusting anything you cannot back up. A confident wrong handoff is worse than an honest gap, so if the conversation does not establish a fact, mark it \`[unverified]\`; leave it out only if nothing in the handoff depends on it. Do not invent a go-ahead: only the user's own explicit words are one, and a proposal of yours is not one until the user approves it. A go-ahead the user gave still stands after compaction, for the work it covers, until the user withdraws it. Never propose edits to {{INSTRUCTIONS_FILE}} as done; flag a wanted change under Awaiting User. No padding; omit empty blocks.
 
 The compaction may come in the middle of work: the engine's own auto-compaction can fire partway through a turn. If something was under way, say in In Flight what step it was at, what you had found that is not yet written down or reported, and what you meant to do next. At a quiet turn end, leave In Flight out.
 
@@ -60,11 +61,11 @@ Then these blocks, in this order, each as a level-2 markdown heading (\`## Task 
 | Procedures | Anything this session will have to run again (a command, an agent spawn, a test run) with its exact settings, or a pointer to the file that holds them. |
 | Open Questions | |
 | Next | Ordered. Ends with "continue (go-ahead given: \\"<the user's words>\\"): ..." when a go-ahead the user gave covers the next step, otherwise "on go: ..." or "wait for the user". |
-| Proposed memories | Rules or facts this session thinks should become long-term memory but has NOT written. For each: the exact text to save, the memory file or kind it belongs in, and the reason. Nothing is written; the next session raises these with the user and carries each forward until the user answers. Only include what is missing from memory and CLAUDE.md. |
+| Proposed memories | Rules or facts this session thinks should become long-term memory but has NOT written. For each: the exact text to save, the memory file or kind it belongs in, and the reason. Nothing is written; the next session raises these with the user and carries each forward until the user answers. Only include what is missing from memory and {{INSTRUCTIONS_FILE}}. |
 | Pointers | Things to re-read rather than recall, and any file this session created or changed that git does not track, with absolute paths. Keep a pointer to the source of any claim a later session may need to re-check (a log, a report, a transcript). Leave out a pointer that nothing depends on. |
 | Retired since last snapshot | Every item in the previous handoff (the one the session started from, if the conversation shows it) not carried forward, with a reason: done + sha, superseded, or no longer relevant. Omit if there was none. |
 
-Use pointers, not copies, but point only at something that still exists after compaction: a file on disk, a commit, a URL. Something that exists only in this conversation (a tool result, an earlier message, an agent's reply) is copied in if the next session needs it. Do not copy rules already in CLAUDE.md or memory.
+Use pointers, not copies, but point only at something that still exists after compaction: a file on disk, a commit, a URL. Something that exists only in this conversation (a tool result, an earlier message, an agent's reply) is copied in if the next session needs it. Do not copy rules already in {{INSTRUCTIONS_FILE}} or memory.
 
 ## Part 2: session-rules.md
 

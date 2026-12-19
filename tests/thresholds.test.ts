@@ -1,12 +1,13 @@
-// Tests for hooks/lib/thresholds.ts: the text of /auto-compact:thresholds and of the
+// Tests for core/thresholds.ts: the text of /auto-compact:thresholds and of the
 // post-compaction notice.
 
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
-import { describeTriggerState, formatCompactNotice, formatThresholds } from '../hooks/lib/thresholds'
-import { DEFAULT_CONFIG, createInitialState, normalizeConfig } from '../hooks/lib/trigger'
-import type { TriggerState } from '../hooks/lib/trigger'
+import { describeTriggerState, formatCompactNotice, formatThresholds } from '../core/thresholds'
+import { DEFAULT_CONFIG, createInitialState, normalizeConfig } from '../core/trigger'
+import type { TriggerState } from '../core/trigger'
+import { CHANGE_VALUE_HINT } from '../claude-code/text'
 
 const idle = (over: Partial<TriggerState> = {}): TriggerState => ({ ...createInitialState(), ...over })
 
@@ -16,13 +17,15 @@ describe('DEFAULT_CONFIG', () => {
       readFileSync(new URL('../.claude-plugin/plugin.json', (import.meta as { url: string }).url), 'utf8'),
     ) as { userConfig: Record<string, { default: number }> }
     const fromManifest = Object.fromEntries(Object.entries(manifest.userConfig).map(([k, v]) => [k, v.default]))
-    expect(fromManifest).toEqual({ ...DEFAULT_CONFIG })
+    // resumeCommand is set by the adapter, not a user option, so it has no manifest entry.
+    const { resumeCommand: _resume, ...numeric } = DEFAULT_CONFIG
+    expect(fromManifest).toEqual(numeric)
   })
 })
 
 describe('formatThresholds', () => {
   test('all defaults: every option marked (default), distances to both thresholds', () => {
-    const text = formatThresholds({ config: normalizeConfig({}), tokens: 150_000, state: idle() })
+    const text = formatThresholds({ config: normalizeConfig({}), tokens: 150_000, state: idle(), changeHint: CHANGE_VALUE_HINT })
     expect(text.split('\n')).toEqual([
       'Context 150,000 tokens; trigger idle.',
       'Soft threshold: 200,000 tokens (default) — 50,000 to go',
@@ -69,8 +72,17 @@ describe('formatThresholds', () => {
     expect(formatThresholds({ config: normalizeConfig({}), tokens: 1, state: idle() })).not.toMatch(warn)
   })
 
+  test('without a changeHint the text has no closing line about changing values; with one it is the last line', () => {
+    const bare = formatThresholds({ config: normalizeConfig({}), tokens: 1, state: idle() })
+    expect(bare).not.toContain('/config')
+    expect(bare).not.toContain('To change a value')
+    const hinted = formatThresholds({ config: normalizeConfig({}), tokens: 1, state: idle(), changeHint: 'HINT-LINE' })
+    expect(hinted.split('\n').at(-1)).toBe('HINT-LINE')
+    expect(hinted.split('\n').slice(0, -1).join('\n')).toBe(bare)
+  })
+
   test('names the way to change values and the reload side effect', () => {
-    const text = formatThresholds({ config: normalizeConfig({}), tokens: 1, state: idle() })
+    const text = formatThresholds({ config: normalizeConfig({}), tokens: 1, state: idle(), changeHint: CHANGE_VALUE_HINT })
     expect(text).toContain('/config')
     expect(text).toContain('"auto-compact"')
     expect(text).toContain('reloads the plugin in every open session')

@@ -22,7 +22,7 @@
 // - Field keys intentionally avoid the substring "token" (case-insensitive) because
 //   Claude Code's debug-log scrubber redacts any `key=value` whose key contains it.
 //
-// Events and fields (formatters in hooks/lib/log.ts):
+// Events and fields (formatters in core/log.ts):
 //
 // Path 1 (load-level, no callId):
 //   load                    event=load

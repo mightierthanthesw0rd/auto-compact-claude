@@ -28,6 +28,11 @@ declare module 'bun:test' {
     toBeLessThan(expected: number): void
     toBeLessThanOrEqual(expected: number): void
     toThrow(expected?: string | RegExp | Error): void
+    toMatchObject(expected: object): void
+    toStartWith(expected: string): void
+    toEndWith(expected: string): void
+    readonly rejects: Matchers<Promise<unknown>>
+    readonly resolves: Matchers<Promise<unknown>>
   }
 
   export const mock: {
@@ -35,8 +40,4 @@ declare module 'bun:test' {
   }
 
   export function expect<T>(actual: T): Matchers<T>
-}
-
-declare module 'node:fs' {
-  export function readFileSync(path: string | URL, encoding: 'utf8'): string
 }

@@ -1,4 +1,4 @@
-// Task 2a (tests-first): tests for hooks/lib/handoff.ts against the locked v1.0.0 contract.
+// Task 2a (tests-first): tests for core/handoff.ts against the locked v1.0.0 contract.
 // Written before the module exists; every assertion here is part of the contract the
 // implementation must satisfy. The module does not exist yet, so these tests fail on
 // import until implementation lands.
@@ -17,8 +17,8 @@ import {
   parseSafetyVerdict,
   planRotation,
   splitHandoffReply,
-} from '../hooks/lib/handoff'
-import type { HandoffPromptInputs, MinimalSessionMessage, MinimalToolResult, MinimalToolUse } from '../hooks/lib/handoff'
+} from '../core/handoff'
+import type { HandoffPromptInputs, MinimalSessionMessage, MinimalToolResult, MinimalToolUse } from '../core/handoff'
 
 const toolUse = (id: string, tool: string, input: Record<string, unknown> = {}): MinimalToolUse =>
   ({ tool_use_id: id, tool, input })
@@ -177,7 +177,7 @@ describe('buildHandoffPrompt', () => {
   const FULL_TEMPLATE =
     'NOW={{NOW}}|TOKENS={{TOKENS}}|TRIGGER={{TRIGGER}}|' +
     'F_START{{FOCUS_BLOCK}}F_END|U_START{{UNSEEN_BLOCK}}U_END|' +
-    'RULES={{SESSION_RULES}}|GIT={{GIT}}'
+    'RULES={{SESSION_RULES}}|GIT={{GIT}}|FILE={{INSTRUCTIONS_FILE}}'
 
   const baseInputs: HandoffPromptInputs = {
     now: '2026-12-17T12:00:00Z',
@@ -185,6 +185,7 @@ describe('buildHandoffPrompt', () => {
     trigger: 'auto',
     sessionRules: 'RuleSentinel-7f: no force pushes',
     git: 'GitSentinel-7f: clean tree',
+    instructionsFile: 'CLAUDE.md',
   }
 
   const between = (s: string, a: string, b: string): string => {

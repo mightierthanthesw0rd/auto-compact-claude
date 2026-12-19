@@ -19,7 +19,7 @@ import {
   parseSafetyVerdict,
   planRotation,
   splitHandoffReply,
-} from './lib/handoff'
+} from '../core/handoff'
 import {
   formatCompactEntryLine,
   formatCompactFilesLine,
@@ -38,19 +38,20 @@ import {
   formatTriggerPauseLine,
   formatTriggerResetLine,
   formatTriggerStateLine,
-} from './lib/log'
-import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from './lib/prompts'
-import { formatCompactNotice, formatThresholds } from './lib/thresholds'
-import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from './lib/trigger'
-import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
+} from '../core/log'
+import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from '../core/prompts'
+import { formatCompactNotice, formatThresholds } from '../core/thresholds'
+import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from '../core/trigger'
+import { createInitialState, normalizeConfig, stepTrigger } from '../core/trigger'
+import { CHANGE_VALUE_HINT, INSTRUCTIONS_FILE } from './text'
 
 // Host adapter for the auto-compact plugin (v1.0.0 redesign).
 //
 // The host requires `$` to be passed only to functions declared at the top level of
 // this file, and every `$.env.get(...)` call to spell its env-var name as an inline
-// string literal. Keep all `$` helpers top-level here and keep pure logic in hooks/lib/.
+// string literal. Keep all `$` helpers top-level here and keep pure logic in core/.
 
-export const PLUGIN_VERSION = '1.1.0'
+export const PLUGIN_VERSION = '1.2.0'
 export const SAFETY_CHECK_TIMEOUT_MS = 30_000
 export const HANDOFF_TIMEOUT_MS = 240_000
 export const COMPACT_LAUNCH_DELAY_MS = 1_000
@@ -67,7 +68,13 @@ const bannerAtom = atom({ plugin: 'auto-compact', key: 'banner' } as const, null
 // The one-line notice shown after the plugin's own trigger compacted and its handoff stood.
 const noticeAtom = atom({ plugin: 'auto-compact', key: 'notice' } as const, null)
 
-let cfg: TriggerConfig = normalizeConfig({})
+// The trigger config with this adapter's resume command (shown in the self-pause notice).
+const configFrom = (options: Readonly<Record<string, unknown>> | undefined): TriggerConfig => ({
+  ...normalizeConfig(options),
+  resumeCommand: `/${PAUSE_COMMAND}`,
+})
+
+let cfg: TriggerConfig = configFrom({})
 let loadId = '0000'
 let interactive = true
 let cwd = ''
@@ -860,6 +867,7 @@ async function handleSessionCompact(
       unseenTruncated: trailing.unseenTruncated,
       sessionRules: existingRules,
       git: git.text,
+      instructionsFile: INSTRUCTIONS_FILE,
     })
 
     let handoffTimeoutMs = HANDOFF_TIMEOUT_MS
@@ -1033,7 +1041,7 @@ export const register: Register = (on, options) => {
   cancelCountdownSilent()
   cancelCompactDelaySilent()
   abortSafetyCheck()
-  cfg = normalizeConfig(options)
+  cfg = configFrom(options)
   loadId = Math.random().toString(16).slice(2, 6).padEnd(4, '0')
   interactive = true
   cwd = ''
@@ -1170,7 +1178,7 @@ export const register: Register = (on, options) => {
     } catch {
       tokens = null
     }
-    return { isTextDisplayOnly: true, text: formatThresholds({ config: cfg, tokens, state: triggerState }) }
+    return { isTextDisplayOnly: true, text: formatThresholds({ config: cfg, tokens, state: triggerState, changeHint: CHANGE_VALUE_HINT }) }
   })
 
   on('session.end', async ($, e, next) => {

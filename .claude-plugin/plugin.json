@@ -1,10 +1,12 @@
 {
   "name": "auto-compact",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Writes a lean handoff inside compaction and triggers compaction automatically when the context grows past a threshold.",
   "author": {
     "name": "Alden Penn"
   },
+  "hooks": "./claude-code/hooks.json",
+  "commands": "./claude-code/commands",
   "types": "./types/index.d.ts",
   "userConfig": {
     "softThreshold": {

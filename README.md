@@ -1,8 +1,19 @@
 # auto-compact
 
-A Claude Code plugin. It watches the size of the context. When the context grows past a threshold, the session is compacted — but instead of Claude Code's generic built-in summary, a fork of the session writes a handoff: a lean snapshot of the task state, the decisions, what is awaiting you and the next steps. The handoff and the session rules replace the conversation context, so Claude can carry on without asking you again. After a compaction Claude carries on only with work you already gave it the go-ahead for; anything else waits for you.
+A plugin for Claude Code, and, since v1.2.0, for OpenCode too (see "OpenCode" below). It watches the size of the context. When the context grows past a threshold, the session is compacted — but instead of Claude Code's generic built-in summary, a fork of the session writes a handoff: a lean snapshot of the task state, the decisions, what is awaiting you and the next steps. The handoff and the session rules replace the conversation context, so Claude can carry on without asking you again. After a compaction Claude carries on only with work you already gave it the go-ahead for; anything else waits for you.
 
 Every compaction of the main conversation writes a handoff, whatever started it: the plugin's own trigger, a typed `/compact [focus]`, and Claude Code's own auto-compaction — including the engine's mid-turn auto-compaction, which can fire partway through a turn.
+
+## OpenCode
+
+auto-compact also runs in [OpenCode](https://opencode.ai) as a server plugin. It does the same job there — watch each session's context size, compact at a soft and a hard threshold, write a handoff instead of OpenCode's own summary — with the same decision logic as the Claude Code plugin (`core/`). The differences are real, though (no countdown banner, a different pause command, thresholds sized for a 262,144-token window), so the OpenCode behaviour is described separately.
+
+- **Details:** `opencode/README.md` (what it does, the options, how the size is measured, known limits).
+- **Install steps:** `INSTALL.html` (open it in a browser).
+- **OpenCode 2.6 or later is recommended.** 2.5.1 works, but the hard threshold acts one step late there: 2.5.1 accepts the hook that runs before each step but never runs it, so the plugin has to wait for the step-ended event.
+- **Required:** set `"compaction": { "auto": false }` in your `opencode.json`. With OpenCode's own automatic compaction on, OpenCode calls the plugin in the middle of a turn and runs a full handoff in the background, even if it later discards the result.
+
+Everything below this section describes the Claude Code plugin.
 
 ## What you see
 
@@ -31,7 +42,15 @@ Subagent compactions pass through untouched. So do headless runs with no screen 
 - **Post-compaction loop guard.** After any compaction, the trigger records the context size at the first turn end after it, and waits until the context grows by at least `loopGuardTokens` (default 50,000) past that baseline before triggering again. The hold applies at the hard threshold too, so a session that keeps regrowing compacts only after meaningful new work.
 - **Trigger retries.** If the compaction command is refused or triggers no compaction, the trigger retries at the next main-agent turn end at or above `softThreshold`, skipping both the countdown and the safety check. (An Escape cancel above is not a failure and does not set this off.) Three consecutive failures self-pause, with a toast that says so.
 
-## Install
+## Repository layout
+
+- `core/` — code shared by both plugins: the trigger rules (thresholds, backoff, loop guard, self-pause), the handoff prompt, reply checking and file rotation, and the log format.
+- `claude-code/` — the Claude Code plugin: `register.ts` (the plugin itself), `hooks.json` and the slash commands in `commands/`.
+- `opencode/` — the OpenCode plugin (`server.ts` is the entry OpenCode loads), with its own `README.md`.
+- `tests/` — unit tests for all of the above, and `tests/live/` for live runs against real Claude Code sessions.
+- `.claude-plugin/` — the Claude Code plugin and marketplace manifests. `docs/` holds design notes (`deviations.md`, `host-facts.md`, `roadmap.md`).
+
+## Install (Claude Code)
 
 A longer guide, with a settings walkthrough and troubleshooting, is in `INSTALL.html` (open it in a browser).
 
@@ -46,13 +65,18 @@ Use the path to your clone in place of `/path/to/auto-compact-claude`.
 
 The installed plugin runs from the clone, not from a copy: a new session uses whatever the clone holds at that moment, including after a branch switch. `claude plugin update` is not needed after a change.
 
-## Uninstall
+## Uninstall (Claude Code)
 
 ```
 claude plugin uninstall auto-compact@auto-compact-claude
 ```
 
 Or turn it off and keep it installed: `claude plugin disable auto-compact@auto-compact-claude`. Either way, these stay behind: the handoff files (`handoff.md`, `handoff.prev1.md`, `handoff.prev2.md`, `handoff.prev3.md`, `session-rules.md`) in the `auto-compact` folder of each session's scratchpad; and the marketplace registration, which `claude plugin marketplace remove auto-compact-claude` removes. v1.0.0 never writes to your memory files; users upgrading from v0.3.0 may still have older entries that v0.3.0's handoff skill wrote.
+
+## Changes in v1.2.0
+
+- New: the OpenCode plugin (`opencode/`). See "OpenCode" above.
+- The code now lives in `core/` (shared), `claude-code/` and `opencode/`. The Claude Code plugin behaves as in v1.1.0; its manifest points at `claude-code/hooks.json` and `claude-code/commands`.
 
 ## Changes from v0.3.0
 
@@ -99,7 +123,7 @@ The plugin writes `[auto-compact]` lines to the debug log. Turn the log on with 
 Every plugin message reads `[auto-compact] load=<loadId> event=<eventName>`; lines for one compaction also carry `call=<callId>`. Claude Code prepends its own timestamp and `[DEBUG]` prefix before each plugin line in the debug file, so an anchored grep (`^\[auto-compact\]`) will not match; grep for `[auto-compact]` unanchored instead. The load line shows the options in effect, after defaults are applied:
 
 ```
-[auto-compact] load=3f9a event=load version=1.1.0 root=/path/to/repo surface=terminal soft=200000 hard=350000 retryTurns=3 retryMinutes=5 countdownSeconds=20 loopGuard=50000
+[auto-compact] load=3f9a event=load version=1.2.0 root=/path/to/repo surface=terminal soft=200000 hard=350000 retryTurns=3 retryMinutes=5 countdownSeconds=20 loopGuard=50000
 ```
 
 Two things to know about the log:
@@ -128,5 +152,5 @@ Run it from the repository. It overrides a user-level install: in that repositor
 
 ## Testing a change
 
-- Unit and adapter tests: `bun test` (the unit, host-adapter and live-grader tests), `tsc -p .`, and `claude plugin validate .`.
+- Unit and adapter tests: `bun test` (the unit, Claude Code adapter, OpenCode adapter and live-grader tests), `tsc -p .` (type check of `core/`, `claude-code/`, `opencode/` and the tests; it needs a TypeScript compiler on your PATH, and no `npm install`), and `claude plugin validate .`.
 - Live end-to-end runs: `tests/live/README.md` drives real Claude Code sessions in tmux (`L1.sh`, `L2.sh`, `L3.sh`, `L6.sh`, graded by `check.mjs`). They cost real money; read the spend guard there first. Run them after any change to the hooks or the prompts.

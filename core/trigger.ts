@@ -28,7 +28,13 @@ export interface TriggerConfig {
   retryMinutes: number
   countdownSeconds: number
   loopGuardTokens: number
+  // The slash command that resumes a paused trigger, as shown to the user in the self-pause
+  // notice (with its leading slash). Set by the host adapter; not a user option.
+  resumeCommand: string
 }
+
+// The numeric options (the ones normalizeConfig reads from the user's options).
+type NumericConfigKey = Exclude<keyof TriggerConfig, 'resumeCommand'>
 
 export const DEFAULT_CONFIG: TriggerConfig = {
   softThreshold: 200_000,
@@ -37,6 +43,7 @@ export const DEFAULT_CONFIG: TriggerConfig = {
   retryMinutes: 5,
   countdownSeconds: 20,
   loopGuardTokens: 50_000,
+  resumeCommand: '/auto-compact:pause',
 }
 
 export type TriggerPhase = 'idle' | 'countdown' | 'checking' | 'compacting'
@@ -95,7 +102,7 @@ type Step = { state: TriggerState; effects: TriggerEffect[] }
 const SELF_PAUSE_FAILURES = 3
 
 // Per-field minimum accepted by normalizeConfig (countdownSeconds allows 0).
-const CONFIG_MINIMA: { readonly [K in keyof TriggerConfig]: number } = {
+const CONFIG_MINIMA: { readonly [K in NumericConfigKey]: number } = {
   softThreshold: 1,
   hardThreshold: 1,
   retryTurns: 1,
@@ -107,7 +114,7 @@ const CONFIG_MINIMA: { readonly [K in keyof TriggerConfig]: number } = {
 export function normalizeConfig(raw: Readonly<Record<string, unknown>> | undefined): TriggerConfig {
   const config: TriggerConfig = { ...DEFAULT_CONFIG }
   if (raw === undefined) return config
-  for (const key of Object.keys(CONFIG_MINIMA) as (keyof TriggerConfig)[]) {
+  for (const key of Object.keys(CONFIG_MINIMA) as NumericConfigKey[]) {
     const value: unknown = raw[key]
     if (typeof value === 'number' && Number.isFinite(value) && value >= CONFIG_MINIMA[key]) {
       config[key] = value
@@ -400,7 +407,7 @@ export function stepTrigger(
       if (failures >= SELF_PAUSE_FAILURES) {
         effects.push({
           type: 'toast',
-          text: `auto-compact: paused after ${failures} compaction failures (/auto-compact:pause to resume)`,
+          text: `auto-compact: paused after ${failures} compaction failures (${config.resumeCommand} to resume)`,
         })
         return {
           state: {

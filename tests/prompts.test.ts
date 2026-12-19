@@ -1,11 +1,11 @@
-// Task 2a (tests-first): tests for hooks/lib/prompts.ts against the locked v1.0.0 contract.
+// Task 2a (tests-first): tests for core/prompts.ts against the locked v1.0.0 contract.
 // Written before the modules exist; every assertion here is part of the contract the
 // implementation must satisfy.
 
 import { describe, expect, test } from 'bun:test'
-import { HANDOFF_PROMPT_PLACEHOLDERS, HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from '../hooks/lib/prompts'
-import { buildHandoffPrompt } from '../hooks/lib/handoff'
-import type { HandoffPromptInputs } from '../hooks/lib/handoff'
+import { HANDOFF_PROMPT_PLACEHOLDERS, HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from '../core/prompts'
+import { buildHandoffPrompt } from '../core/handoff'
+import type { HandoffPromptInputs } from '../core/handoff'
 
 const SAMPLE_INPUTS: HandoffPromptInputs = {
   now: '2026-12-17T12:00:00Z',
@@ -16,6 +16,7 @@ const SAMPLE_INPUTS: HandoffPromptInputs = {
   unseenTruncated: false,
   sessionRules: 'RuleSentinel-7f: no force pushes',
   git: 'GitSentinel-7f: clean tree',
+  instructionsFile: 'CLAUDE.md',
 }
 
 describe('HANDOFF_PROMPT_TEMPLATE placeholders', () => {
@@ -28,6 +29,7 @@ describe('HANDOFF_PROMPT_TEMPLATE placeholders', () => {
       'UNSEEN_BLOCK',
       'SESSION_RULES',
       'GIT',
+      'INSTRUCTIONS_FILE',
     ])
     for (const name of HANDOFF_PROMPT_PLACEHOLDERS) {
       expect(HANDOFF_PROMPT_TEMPLATE).toContain(`{{${name}}}`)
@@ -67,6 +69,21 @@ describe('HANDOFF_PROMPT_TEMPLATE placeholders', () => {
     expect(out).toContain(SAMPLE_INPUTS.unseenText ?? '')
     expect(out).toContain(SAMPLE_INPUTS.sessionRules)
     expect(out).toContain(SAMPLE_INPUTS.git)
+  })
+
+  // The instructions file name is a parameter: Claude Code passes CLAUDE.md, another host
+  // passes its own. The file name fills each place directly, with no article before it (so AGENTS.md never reads "a AGENTS.md").
+  test('the instructions file name fills all three places', () => {
+    const claude = buildHandoffPrompt(HANDOFF_PROMPT_TEMPLATE, SAMPLE_INPUTS)
+    expect(claude).toContain('Never propose edits to CLAUDE.md as done')
+    expect(claude).toContain('missing from memory and CLAUDE.md.')
+    expect(claude).toContain('Do not copy rules already in CLAUDE.md or memory.')
+
+    const other = buildHandoffPrompt(HANDOFF_PROMPT_TEMPLATE, { ...SAMPLE_INPUTS, instructionsFile: 'AGENTS.md' })
+    expect(other).toContain('Never propose edits to AGENTS.md as done')
+    expect(other).toContain('missing from memory and AGENTS.md.')
+    expect(other).toContain('Do not copy rules already in AGENTS.md or memory.')
+    expect(other).not.toContain('CLAUDE.md')
   })
 })
 

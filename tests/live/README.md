@@ -137,7 +137,7 @@ What the grader expects from the host (learned in round 1, 2026-12-18):
 - This host version puts the session scratchpad at `/private/tmp/claude-<uid>/s/<digits>/scratchpad`; `finish` finds it
   from the debug log and records `scratchpad_layout` in `facts.txt`.
 
-Always run the grader with `bun`, not `node`: it imports the plugin's own `hooks/lib/handoff.ts` to get the exact
+Always run the grader with `bun`, not `node`: it imports the plugin's own `core/handoff.ts` to get the exact
 handoff and pointer message texts.
 
 ## Spend guard
@@ -169,10 +169,10 @@ L4 is run by hand and is not recorded by these scripts. `bash lib.sh spend` show
 AC_LIB=<folder with log.ts and handoff.ts> bun test tests/live
 ```
 
-The fixtures are built with the real formatters from `hooks/lib/log.ts`, so a schema change breaks them, and the toast
-texts they use are the plugin's real ones (a test reads every `safeToast` text out of `hooks/register.ts`, found next to
-`AC_LIB`, and requires the grader's toast pattern to match it). Inside the plugin repo `AC_LIB` is optional (`../../hooks/lib`
+The fixtures are built with the real formatters from `core/log.ts`, so a schema change breaks them, and the toast
+texts they use are the plugin's real ones (a test reads every `safeToast` text out of `claude-code/register.ts`, found next to
+`AC_LIB`, and requires the grader's toast pattern to match it). Inside the plugin repo `AC_LIB` is optional (`../../core`
 is used). To test against a particular commit:
-`bash lib.sh archive-lib <sha> /private/tmp/ac-lib && AC_LIB=/private/tmp/ac-lib/hooks/lib bun test tests/live`
-(`archive-lib` copies `hooks/register.ts` as well). The tests start no `claude` and no tmux; the shell tests use a stand-in
+`bash lib.sh archive-lib <sha> /private/tmp/ac-lib && AC_LIB=/private/tmp/ac-lib/core bun test tests/live`
+(`archive-lib` copies `claude-code/register.ts` as well). The tests start no `claude` and no tmux; the shell tests use a stand-in
 `tmux` function and a scratch spend folder, and every folder the tests make is removed when they end.

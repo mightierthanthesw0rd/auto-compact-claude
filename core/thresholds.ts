@@ -1,6 +1,6 @@
 // Text for the `/auto-compact:thresholds` command and for the post-compaction notice.
 //
-// Pure functions, no host globals: the adapter (hooks/register.ts) reads the live values
+// Pure functions, no host globals: the adapter (claude-code/register.ts) reads the live values
 // (options in effect, context size, trigger state) and passes them in; the strings come
 // out ready to show. Kept separate so the wording can be unit-tested.
 
@@ -66,6 +66,8 @@ export interface ThresholdsView {
   // The manifest defaults; tests can pass their own. Defaults to DEFAULT_CONFIG, which
   // a test keeps equal to .claude-plugin/plugin.json.
   defaults?: TriggerConfig
+  // The host's closing line on how to change an option; left off when not given.
+  changeHint?: string
 }
 
 export function formatThresholds(view: ThresholdsView): string {
@@ -93,9 +95,7 @@ export function formatThresholds(view: ThresholdsView): string {
       'Warning: the hard threshold is at or below the soft threshold, so every auto-compaction skips the safety check and any not-now wait.',
     )
   }
-  lines.push(
-    'To change a value, run /config and search for "auto-compact". A change reloads the plugin in every open session: it resumes a paused auto-compact and clears the loop guard, any not-now wait and a running countdown.',
-  )
+  if (view.changeHint !== undefined) lines.push(view.changeHint)
   return lines.join('\n')
 }
 
