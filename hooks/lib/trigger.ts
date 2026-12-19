@@ -165,8 +165,12 @@ const logLoopGuard = (
   loopGuardTokens: config.loopGuardTokens,
 })
 
+// Token counts are shown in thousands ("312k"), in the countdown banner and the
+// post-compaction notice alike.
+export const tokensInK = (tokens: number): number => Math.round(tokens / 1000)
+
 const countdownBanner = (tokens: number, seconds: number): string =>
-  `auto-compact: ${Math.round(tokens / 1000)}k tokens — compacting in ${seconds}s (/auto-compact:pause to pause)`
+  `auto-compact: ${tokensInK(tokens)}k tokens — compacting in ${seconds}s (/auto-compact:pause to pause)`
 
 // Enters the compacting phase: runs the compaction command and clears the banner.
 const enterCompacting = (state: TriggerState, tokens: number | null, cause: string): Step => ({

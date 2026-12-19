@@ -36,34 +36,22 @@ Removed on 2026-12-19 (Alden): the v1.0.0 redesign removed the problem. A refuse
 
 **What would start the work.** Alden asked for it on 2026-12-18; it is the next candidate after v1.0.0 merges. The first step is a probe: invoke a skill, compact through the hook, and record how the skill text appears in `e.messages` (its shape and `handle`) and what Claude Code's built-in compaction puts in `invoked_skills`. Then a live test: a workflow skill is invoked, the session is compacted, and the next turn must follow a step that only the skill's text contains.
 
-## 3. Show and change the thresholds from inside Claude Code
+## 3. Retired: show the thresholds from inside Claude Code
 
-**The problem.** The person can't see the soft and hard thresholds without leaving the session. The values live in user settings (`pluginConfigs["auto-compact@auto-compact-claude"].options`; see the README's Options section), and the only place they show in effect is the `load` line in the debug log. Changing them means editing `settings.json` by hand or running `claude plugin configure` in a shell. Nothing in the session says how close the context is to either threshold until the countdown banner appears.
+Built in v1.1.0 (2026-12-19): `/auto-compact:thresholds` shows the options in effect, the context size and the trigger state; changing values goes through `/config`, which already lists the plugin's options, so the command takes no arguments. The full entry is in git history before this change. The number is kept so that references to entry 4 stay valid.
 
-**What is known.** The plugin has one command today, `/auto-compact:pause`, and it is handled entirely by the mod (`commands/pause.md` tells the model to do nothing), so a mod-handled command is a pattern that already works. **[read]** The plugin reads its options at load. Whether a value changed mid-session takes effect without a reload, and whether a mod can write its own options back to user settings, are not yet checked. **[unverified]**
+## 4. Retired: say so on screen when auto-compact compacts
 
-**What it would do.**
-1. **Show.** A command, for example `/auto-compact:thresholds`, replies with the values in effect (`softThreshold`, `hardThreshold`, and the related `countdownSeconds` and `loopGuardTokens`), the current context size and how far it is from each threshold, and whether each value came from settings or is the default.
-2. **Change.** The same command with arguments, for example `/auto-compact:thresholds soft=250000 hard=380000`, sets new values, and `/auto-compact:thresholds reset` puts them back to the defaults. It applies the same checks as the settings (a number of at least 1; a missing or out-of-range value falls back to its default) and says so when `hardThreshold` is at or below `softThreshold`, since every auto-compaction then skips the safety check.
-3. **Scope.** Open choice: a change could last for this session only (like a pause) or be saved to user settings so new sessions use it. Saving is more useful; a session-only change is simpler and cannot leave settings in a bad state.
+Built in v1.1.0 (2026-12-19): after a compaction the plugin's own trigger started and whose handoff stood, a notice shows in the band above the prompt. The full entry is in git history before this change. The number is kept so that other references stay valid.
 
-**Decided for now.** Nothing; requested by Alden on 2026-12-18.
+## 5. The handoff may list a slash command that already ran as a pending question
 
-**What would start the work.** A short probe of the host's mod API: how a command passes arguments to the mod, whether the mod can read and write its own options, and whether a changed option reaches the running trigger without a reload. The answers decide the scope choice above.
+**The problem.** A slash command the user types (such as `/auto-compact:thresholds` or `/auto-compact:pause`) appears in the transcript as a command row, followed by a second row holding the command's output (`<local-command-stdout>`). The model writing the handoff can read the command row as a request it has not carried out yet, and list it under Awaiting User. The next session might then ask the user a pointless question, or run the command again.
 
-## 4. Say so on screen when auto-compact compacts, in the Desktop app
+**What was seen.** Once. In the v1.1.0 live CLI run (2026-12-19, Claude Code 2.1.353, Haiku), `/auto-compact:thresholds` ran and printed its output before a plugin compaction. The handoff said under Awaiting User: "Do you still want /auto-compact:thresholds run (it shows the auto-compact thresholds, context size and trigger state)? I have not run it." **[observed]** This was the only live run so far in which a plugin command ran before a handoff. The earlier runs (L4, L6a) had none, so how often this happens is unknown. **[observed]** The handoff prompt (`hooks/lib/prompts.ts`) gives no guidance on command rows. **[read]**
 
-**The problem.** When the plugin compacts a session in Claude Code Desktop, the person sees a `/compact` message they never typed, then the "Compacted session" line. Nothing says that auto-compact sent it, or why. A person who doesn't know the plugin is installed, or forgot, has no way to tell where the command came from (Alden, 2026-12-18).
+**Decided for now.** v1.1.0 ships with this as a known limit (Alden, 2026-12-19). **Testing is required before deciding whether to build a fix.**
 
-**What was seen.** Live run L4, 2026-12-18, Claude Code Desktop (2.1.353), Haiku, with the countdown off (`countdownSeconds` 0) and tiny thresholds. The plugin compacted after the first turn by itself: the turn ended at 23:09:37.5 and the `/compact` was queued about a second later. On screen there was a `/compact` message bubble and the "Compacted session · from 77.5K tokens" line, and nothing else. **[observed]** The transcript and screenshot are kept on the maintainer's machine in `build/9_live_test_evidence/L4-desktop/`.
+**A possible fix.** Add a short paragraph to the handoff prompt. It would explain that command rows are things the user did in the interface, not requests to the model. A command whose output is shown has already run, so what the next session needs is the result, if anything. It would give close calls: pause, the thresholds command, a command that failed, and a command row with no visible output. The cost is about 800 more characters in every handoff request. The draft text is in the maintainer's notes (`build/10_thresholds_and_notice/`, not in the repository).
 
-**What is known.**
-- The plugin shows a toast only when a handoff fails or falls back (`hooks/register.ts`); a compaction that works shows nothing of its own. **[read]**
-- In the CLI, a countdown banner shows before the compaction (README, "How it works", step 2). Whether that banner shows in the Desktop app is not tested: L4 ran with the countdown off. **[unverified]**
-- The command bubble is drawn by Desktop. Whether a plugin can label it, or start the compaction without one, is not known. **[unverified]**
-
-**What it would do.** After a compaction the plugin started, show a short notice, for example a toast `auto-compact: compacted at 312k tokens; handoff saved` that names the handoff file. The notice could cover every surface, not only Desktop. If Desktop does not draw the countdown banner, show the countdown there another way, for example as a toast.
-
-**Decided for now.** Nothing; requested by Alden on 2026-12-18.
-
-**What would start the work.** A Desktop run with the default countdown (20 s), to see whether the banner and toasts show there, and a look at the host's types for a way to label a command a plugin runs.
+**What would start the work.** A measurement run: repeat the steps (run `/auto-compact:thresholds`, then force a plugin compaction) about 5 times with Haiku and 3 times with Sonnet. The estimated total is about $0.40, with a cap of $0.50. Count how many handoffs list the command as pending, then decide from that count whether to build the fix.

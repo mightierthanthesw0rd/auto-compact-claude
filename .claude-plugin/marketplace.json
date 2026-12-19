@@ -6,7 +6,7 @@
     {
       "name": "auto-compact",
       "source": "./",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "Hands-off compaction that replaces context with a lean handoff snapshot"
     }
   ]
