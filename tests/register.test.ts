@@ -1133,7 +1133,7 @@ describe('Path 1: own-compaction outcomes, Escape (I-2), failures and loop guard
     await h.advanceMs(COMPACT_LAUNCH_DELAY_MS)
     await h.waitForLine(/event=trigger\.command .*result=no-compaction failures=3/)
 
-    expect(h.toasts.some((t) => t.includes('paused after 3 compaction failures'))).toBe(true)
+    expect(h.toasts).toContain('auto-compact: paused after 3 compaction failures (/auto-compact:pause to resume)')
     const band = textsOf(await h.fire('ui.render', { component: 'AbovePrompt', props: { hasSurvey: false } }))
     expect(band.some((t) => t.includes('paused after 3 compaction failures'))).toBe(true)
 

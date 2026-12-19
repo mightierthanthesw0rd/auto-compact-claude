@@ -19,7 +19,7 @@ import { appendLog, persistHandoff, readRules, sessionDir } from './files'
 import type { Env } from './files'
 import { CHARS_PER_TOKEN, measureContext, messagesOf } from './measure'
 import type { Measurement } from './measure'
-import { resolveOptions } from './options'
+import { OC_PAUSE_COMMAND, resolveOptions } from './options'
 import type { OcOptions } from './options'
 import { buildSummary, parseHandoffReply } from './reply'
 import {
@@ -47,7 +47,7 @@ export const PLUGIN_ID = 'auto-compact'
 export const PLUGIN_VERSION = '1.2.0'
 export const INSTRUCTIONS_FILE = 'AGENTS.md'
 export const RULES_ENTRY_KEY = 'auto-compact-session-rules'
-export const PAUSE_COMMAND = 'auto-compact-pause'
+export const PAUSE_COMMAND = OC_PAUSE_COMMAND
 
 // A compaction we asked for that has not finished after this long is given up on, so a lost
 // event cannot keep the trigger busy forever.

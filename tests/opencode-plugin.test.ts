@@ -304,7 +304,8 @@ describe('the shared pending flag and the loop guard', () => {
     expect(h.state(SESSION)?.pending).toBe(false)
     expect(h.state(SESSION)?.trigger.paused).toBe(true)
     expect(h.state(SESSION)?.trigger.pauseReason).toBe('failures')
-    expect(f.calls.synthetic.at(-1)?.text).toContain('paused after 3 compaction failures')
+    expect(f.calls.synthetic.at(-1)?.description).toBe('auto-compact: paused after 3 compaction failures (/auto-compact-pause to resume)')
+    expect(f.calls.synthetic.at(-1)?.text).not.toContain('/auto-compact:pause')
     await f.fireStep(SESSION)
     expect(f.calls.compact.length).toBe(3) // paused
   })

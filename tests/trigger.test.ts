@@ -77,6 +77,7 @@ describe('DEFAULT_CONFIG', () => {
       retryMinutes: 5,
       countdownSeconds: 20,
       loopGuardTokens: 50_000,
+      resumeCommand: '/auto-compact:pause',
     })
   })
 })
@@ -124,6 +125,7 @@ describe('normalizeConfig', () => {
       retryMinutes: 2,
       countdownSeconds: 5,
       loopGuardTokens: 10_000,
+      resumeCommand: '/auto-compact:pause',
     })
   })
 
@@ -172,6 +174,7 @@ describe('normalizeConfig', () => {
       retryMinutes: 5,
       countdownSeconds: 0,
       loopGuardTokens: 50_000,
+      resumeCommand: '/auto-compact:pause',
     })
     // Every field invalid at once: the result is exactly the defaults.
     expect(
@@ -784,6 +787,10 @@ describe('command.finished and the 3-failure self-pause', () => {
     const toast = one(toasts, 'toast')
     expect(toast.text.length).toBeGreaterThan(0)
     expect(toast.text).toMatch(/pause|fail/i)
+    // The default config names the Claude Code command; another adapter's config names its own.
+    expect(toast.text).toBe('auto-compact: paused after 3 compaction failures (/auto-compact:pause to resume)')
+    const other = stepTrigger(state, { type: 'command.finished', compacted: false, refused: true }, { ...DEFAULT_CONFIG, resumeCommand: '/other-pause' })
+    expect(one(ofType(other.effects, 'toast'), 'toast').text).toBe('auto-compact: paused after 3 compaction failures (/other-pause to resume)')
   })
 
   test('compact.completed after 2 failures resets the counter so the next failure starts at 1', () => {

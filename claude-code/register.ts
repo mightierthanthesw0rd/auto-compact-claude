@@ -68,7 +68,13 @@ const bannerAtom = atom({ plugin: 'auto-compact', key: 'banner' } as const, null
 // The one-line notice shown after the plugin's own trigger compacted and its handoff stood.
 const noticeAtom = atom({ plugin: 'auto-compact', key: 'notice' } as const, null)
 
-let cfg: TriggerConfig = normalizeConfig({})
+// The trigger config with this adapter's resume command (shown in the self-pause notice).
+const configFrom = (options: Readonly<Record<string, unknown>> | undefined): TriggerConfig => ({
+  ...normalizeConfig(options),
+  resumeCommand: `/${PAUSE_COMMAND}`,
+})
+
+let cfg: TriggerConfig = configFrom({})
 let loadId = '0000'
 let interactive = true
 let cwd = ''
@@ -1035,7 +1041,7 @@ export const register: Register = (on, options) => {
   cancelCountdownSilent()
   cancelCompactDelaySilent()
   abortSafetyCheck()
-  cfg = normalizeConfig(options)
+  cfg = configFrom(options)
   loadId = Math.random().toString(16).slice(2, 6).padEnd(4, '0')
   interactive = true
   cwd = ''

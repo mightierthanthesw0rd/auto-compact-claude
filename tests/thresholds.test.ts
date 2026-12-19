@@ -17,7 +17,9 @@ describe('DEFAULT_CONFIG', () => {
       readFileSync(new URL('../.claude-plugin/plugin.json', (import.meta as { url: string }).url), 'utf8'),
     ) as { userConfig: Record<string, { default: number }> }
     const fromManifest = Object.fromEntries(Object.entries(manifest.userConfig).map(([k, v]) => [k, v.default]))
-    expect(fromManifest).toEqual({ ...DEFAULT_CONFIG })
+    // resumeCommand is set by the adapter, not a user option, so it has no manifest entry.
+    const { resumeCommand: _resume, ...numeric } = DEFAULT_CONFIG
+    expect(fromManifest).toEqual(numeric)
   })
 })
 

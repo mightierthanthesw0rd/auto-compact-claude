@@ -7,6 +7,10 @@ import { normalizeConfig } from '../core/trigger'
 import type { TriggerConfig } from '../core/trigger'
 
 // Defaults from the M2 measurements on a 262,144-token window (soft 57%, hard 76%).
+// The server command that pauses and resumes the plugin (registered in plugin.ts), and the
+// text the self-pause notice gives for resuming.
+export const OC_PAUSE_COMMAND = 'auto-compact-pause'
+
 export const OC_DEFAULT_SOFT = 150_000
 export const OC_DEFAULT_HARD = 200_000
 
@@ -57,6 +61,7 @@ export function resolveOptions(raw: Readonly<Record<string, unknown>> | undefine
   if (!valid(src.hardThreshold)) trigger.hardThreshold = OC_DEFAULT_HARD
   // No countdown banner on OpenCode: there is no TUI part, so the check starts at once.
   trigger.countdownSeconds = 0
+  trigger.resumeCommand = `/${OC_PAUSE_COMMAND}`
   return {
     trigger,
     oc: {
