@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { PAUSE_COMMAND, RULES_ENTRY_KEY, withTimeout } from '../opencode/plugin'
+import { PAUSE_COMMAND, PLUGIN_VERSION, RULES_ENTRY_KEY, withTimeout } from '../opencode/plugin'
 import type { PluginHandle } from '../opencode/plugin'
 import {
   DIR,
@@ -581,4 +581,9 @@ test('the load line records the options in effect', async () => {
   const { f, h } = await boot({ softThreshold: 15_000, hardThreshold: 25_000, loopGuardTokens: 5_000 })
   expect(h.config.softThreshold).toBe(15_000)
   expect(f.logOf('load')[0]).toMatchObject({ soft: 15_000, hard: 25_000, loopGuard: 5_000, directory: DIR })
+})
+
+test('the adapter version matches the plugin manifest', () => {
+  const manifest = JSON.parse(readFileSync(join(import.meta.dir, '..', '.claude-plugin', 'plugin.json'), 'utf8')) as { version: string }
+  expect(PLUGIN_VERSION).toBe(manifest.version)
 })

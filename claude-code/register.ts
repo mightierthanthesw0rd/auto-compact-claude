@@ -51,7 +51,7 @@ import { CHANGE_VALUE_HINT, INSTRUCTIONS_FILE } from './text'
 // this file, and every `$.env.get(...)` call to spell its env-var name as an inline
 // string literal. Keep all `$` helpers top-level here and keep pure logic in core/.
 
-export const PLUGIN_VERSION = '1.1.0'
+export const PLUGIN_VERSION = '1.2.0'
 export const SAFETY_CHECK_TIMEOUT_MS = 30_000
 export const HANDOFF_TIMEOUT_MS = 240_000
 export const COMPACT_LAUNCH_DELAY_MS = 1_000
