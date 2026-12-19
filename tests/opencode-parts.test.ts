@@ -260,14 +260,19 @@ describe('reply parsing', () => {
     expect(parsed.valid).toBe(false)
   })
 
-  test('the summary carries the handoff, and the rules only when they could not be put', () => {
-    const a = buildSummary({ now: 'N', trigger: 'plugin', tokens: '1,000', handoff: '# H\nbody', inlineRules: null })
+  test('the summary carries the handoff; the rules go where they really are (instructions, inline, or nowhere)', () => {
+    const a = buildSummary({ now: 'N', trigger: 'plugin', tokens: '1,000', handoff: '# H\nbody', rules: { kind: 'instructions' } })
     expect(a).toContain('## Handoff\n# H\nbody')
     expect(a).toContain('auto-compact-session-rules')
     expect(a).not.toContain('## Session rules')
     expect(a).toContain('not from the user')
-    const b = buildSummary({ now: 'N', trigger: 'manual', tokens: '1', handoff: '# H', inlineRules: '- rule' })
+    const b = buildSummary({ now: 'N', trigger: 'manual', tokens: '1', handoff: '# H', rules: { kind: 'inline', text: '- rule' } })
     expect(b).toContain('## Session rules\n- rule')
+    expect(b).not.toContain('auto-compact-session-rules')
+    const c = buildSummary({ now: 'N', trigger: 'auto', tokens: '1', handoff: '# H', rules: { kind: 'none' } })
+    expect(c).not.toContain('auto-compact-session-rules')
+    expect(c).not.toContain('## Session rules')
+    expect(c).toContain('trigger: auto')
   })
 })
 

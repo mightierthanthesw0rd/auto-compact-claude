@@ -61,7 +61,7 @@ export interface SessionInfo {
   parentID?: string
   title?: string
   model?: ModelRef
-  location?: { directory?: string }
+  location?: { directory?: string; workspaceID?: string }
 }
 
 // A model message as the `compaction` hook sees it (the AI message shape).
@@ -131,7 +131,7 @@ export interface CommandEditor {
 
 export interface PluginContext {
   readonly app: { version?: string; name?: string }
-  readonly location: { directory: string; project?: { id?: string; directory?: string } }
+  readonly location: { directory: string; workspaceID?: string; project?: { id?: string; directory?: string } }
   readonly options: Readonly<Record<string, unknown>> | undefined
   readonly event: {
     subscribe: (options?: { types?: readonly string[]; signal?: AbortSignal }) => AsyncIterable<PluginEvent>
@@ -148,7 +148,9 @@ export interface PluginContext {
   readonly session: {
     get: (input: { sessionID: string }) => Promise<SessionInfo>
     context: (input: { sessionID: string }) => Promise<SessionMsg[] | { data: SessionMsg[] }>
-    compact: (input: { sessionID: string; delivery?: 'steer' | 'queue' }) => Promise<{ id: string }>
+    // The admitted inbox item. When a compaction was already pending, that existing item comes
+    // back (with its own delivery mode), not a new one.
+    compact: (input: { sessionID: string; delivery?: 'steer' | 'queue' }) => Promise<{ id: string; delivery?: string }>
     synthetic: (input: {
       sessionID: string
       text: string
@@ -156,7 +158,11 @@ export interface PluginContext {
       resume?: boolean
     }) => Promise<unknown>
     instructions: {
-      entry: { put: (input: { sessionID: string; key: string; value: string }) => Promise<unknown> }
+      entry: {
+        put: (input: { sessionID: string; key: string; value: string }) => Promise<unknown>
+        // 2.6.4 has it (`session.instructions.entry.remove`); absent or failing on older hosts.
+        remove?: (input: { sessionID: string; key: string }) => Promise<unknown>
+      }
     }
     hook: (name: string, callback: (input: any) => Promise<void> | void) => Promise<Registration>
   }

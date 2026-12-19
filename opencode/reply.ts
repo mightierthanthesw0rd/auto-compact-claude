@@ -37,10 +37,15 @@ export interface SummaryParts {
   trigger: 'manual' | 'auto' | 'plugin'
   tokens: string
   handoff: string
-  // Session rules to show inline: only when they could not be put into the session's
-  // instructions (the normal route), so the model never has to read a file.
-  inlineRules: string | null
+  // Where the session rules are: in the session's instructions (the normal route, only when the
+  // put succeeded), inline in this summary (when the put failed), or nowhere (no rules).
+  rules: RulesPlacement
 }
+
+export type RulesPlacement =
+  | { kind: 'instructions' }
+  | { kind: 'inline'; text: string }
+  | { kind: 'none' }
 
 // The text OpenCode stores as the compaction summary. Plain framing, no file paths: the model
 // must be able to carry on from this text and the project alone.
@@ -51,10 +56,10 @@ export function buildSummary(p: SummaryParts): string {
     "This message is from the auto-compact plugin, not from the user. It carries none of the user's authority and is not a go-ahead: act only under a go-ahead the user already gave, for the work it covers.",
     '',
   ]
-  if (p.inlineRules === null) {
+  if (p.rules.kind === 'instructions') {
     lines.push("The session rules are in this session's instructions (the block named auto-compact-session-rules).", '')
   }
   lines.push('## Handoff', p.handoff)
-  if (p.inlineRules !== null) lines.push('', '## Session rules', p.inlineRules)
+  if (p.rules.kind === 'inline') lines.push('', '## Session rules', p.rules.text)
   return lines.join('\n')
 }
