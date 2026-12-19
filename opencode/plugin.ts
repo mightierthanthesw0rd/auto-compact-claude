@@ -66,6 +66,8 @@ const RESUBSCRIBE_MS = 500
 const RESUBSCRIBE_MAX_MS = 30_000
 // Events every supported OpenCode sends, and later ones (2.6.4) that a host may not know.
 const BASE_EVENT_TYPES = ['session.step.ended', 'session.compaction.started', 'session.compaction.ended', 'session.compaction.failed']
+// Consecutive subscriptions that throw before any event, before the later types are given up on.
+const PRE_EVENT_THROWS_BEFORE_FALLBACK = 3
 const EXTRA_EVENT_TYPES = ['session.execution.interrupted', 'session.moved', 'session.deleted']
 
 export interface Deps {
@@ -106,6 +108,11 @@ export interface SessionState {
   compactionStartedAt: number
   // Why the running compaction started ('auto' is OpenCode's own trigger), when it announced it.
   lastReason: string | undefined
+  // Primary model requests seen in this session, and the count when the running compaction
+  // started: a compaction.ended that arrives after a primary request has already happened must
+  // not raise `pending` again (the request cleared it).
+  primarySeq: number
+  compactionPrimarySeq: number | undefined
   ownIds: Set<string>
   lastStartedInput: string | undefined
   checkAbort: AbortController | null
@@ -239,14 +246,23 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
   // Bumped by every prompt: an idle check that started before a prompt must not go on after it.
   const promptSeqs = new Map<string, number>()
   const promptSeq = (sessionID: string): number => promptSeqs.get(sessionID) ?? 0
+  // Bumped when a session is forgotten (moved, deleted): a lookup that started before cannot cache.
+  const lookupGens = new Map<string, number>()
+  const lookupGen = (sessionID: string): number => lookupGens.get(sessionID) ?? 0
 
   const doLookup = async (sessionID: string): Promise<SessionState | null> => {
+    const gen = lookupGen(sessionID)
     let info
     try {
       info = await ctx.session.get({ sessionID })
     } catch (err) {
       // Not cached: the next call tries again.
       log('scope.lookup-failed', { sessionID, error: errMsg(err) })
+      return null
+    }
+    if (lookupGen(sessionID) !== gen) {
+      // The session was moved or deleted while this was being looked up: the answer is stale.
+      log('scope.lookup-stale', { sessionID })
       return null
     }
     const directory = info.location?.directory
@@ -279,6 +295,8 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       compactionRunning: false,
       compactionStartedAt: 0,
       lastReason: undefined,
+      primarySeq: 0,
+      compactionPrimarySeq: undefined,
       ownIds: new Set(),
       lastStartedInput: undefined,
       checkAbort: null,
@@ -298,6 +316,10 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       }
     } catch (err) {
       log('storage.read-failed', { sessionID, error: errMsg(err) })
+    }
+    if (lookupGen(sessionID) !== gen) {
+      log('scope.lookup-stale', { sessionID })
+      return null
     }
     states.set(sessionID, st)
     log('scope.in', { sessionID, directory, title: info.title ?? null, paused: st.trigger.paused })
@@ -322,6 +344,7 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
     states.delete(sessionID)
     lookups.delete(sessionID)
     promptSeqs.delete(sessionID)
+    lookupGens.set(sessionID, lookupGen(sessionID) + 1)
     log('scope.forget', { sessionID, why, wasInScope: st !== undefined && st !== null })
     if (st === undefined || st === null) return
     st.gone = true
@@ -472,6 +495,11 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       st.pending = false
       st.ownRequested = false
       st.compactionRunning = false
+      // The abandoned compaction is forgotten, so a late event for it cannot be pinned on a retry.
+      st.ownIds.clear()
+      st.lastStartedInput = undefined
+      st.lastReason = undefined
+      st.compactionPrimarySeq = undefined
       await runEffects(st, dispatch(st, { type: 'command.finished', compacted: false, refused: false, aborted: false, detail: 'no report' }), 'queue', 'unstick')
     } else if (st.pending && st.trigger.phase === 'idle' && !st.compactionRunning && now() - st.pendingSince > PENDING_STUCK_MS) {
       log('pending.expired', { sessionID: st.id, ageMs: now() - st.pendingSince, note: 'no primary model request followed the last compaction' }, 'warn')
@@ -543,6 +571,10 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       await unstick(st)
       if (st.compactionRunning) {
         log('soft.skip', { sessionID: st.id, why: 'compaction-running' })
+        return
+      }
+      if (st.pending) {
+        log('soft.skip', { sessionID: st.id, why: 'pending' })
         return
       }
       const m = await readMeasure(st, 'idle')
@@ -659,12 +691,16 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
     const dead = (): boolean => run.cancelled || session.gone || controller.signal.aborted
     // The model name the SESSION uses, not the compaction hook's (which is the compaction
     // agent's, when one is configured): the point is to catch a session switched to another model.
-    session.compactionModelKey = modelKey(session.model)
+    session.compactionModelKey = session.model !== undefined ? modelKey(session.model) : undefined
     const started = now()
     try {
       const dir = sessionDir(env(), session.id, deps.home)
       const rules = readRules(dir)
       const git = await gitStatus(session.directory)
+      if (dead()) {
+        log('handoff.discarded', { sessionID: session.id, call: callId, why: 'compaction-cancelled', ms: now() - started })
+        return
+      }
       const rendered = renderHookMessages(e.messages)
       const transcriptChars = joinTranscript(rendered).length
       const trigger = session.ownRequested ? 'plugin' : session.lastReason === 'auto' ? 'auto' : 'manual'
@@ -750,6 +786,11 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       } else if (rules.readable && session.rulesEntry) {
         await clearRulesEntry(session, callId) // none to carry now: do not leave an old block behind
       }
+      if (dead()) {
+        // Cancelled while the rules were being put: no result for a compaction that did not happen.
+        log('handoff.discarded', { sessionID: session.id, call: callId, why: 'compaction-cancelled', ms: now() - started })
+        return
+      }
       e.result = {
         summary: buildSummary({ now: nowIso, trigger, tokens: tokensLabel, handoff: parsed.part1, rules: placement }),
       }
@@ -768,6 +809,7 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       if (st === null) return
       if (e.kind === 'primary') {
         st.pending = false
+        st.primarySeq += 1
         const key = modelKey(e.model)
         if (st.compactionModelKey !== undefined && st.compactionModelKey !== key) {
           // OpenCode bug #70428: a compaction switched the session to the default model.
@@ -842,6 +884,7 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
         // Any compaction, ours or not, holds the checks back until it ends or fails.
         st.compactionRunning = true
         st.compactionStartedAt = now()
+        st.compactionPrimarySeq = st.primarySeq
         const own = isOwn(st, d.inputID)
         log('compaction.started', { sessionID, reason: d.reason ?? null, inputID: d.inputID ?? null, own })
         if (d.reason === 'auto') {
@@ -863,8 +906,13 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
         log('compaction.ended', { sessionID, own, summaryChars: typeof d.text === 'string' ? d.text.length : null })
         // The step hook re-fires in this same millisecond, and the context it reads may still be
         // the old one: keep (or raise) the flag until the next primary model request.
-        st.pending = true
-        st.pendingSince = now()
+        // But not when a primary request already ran since this compaction started: it cleared the
+        // flag, and the event only arrived late.
+        if (st.compactionPrimarySeq === undefined || st.compactionPrimarySeq === st.primarySeq) {
+          st.pending = true
+          st.pendingSince = now()
+        }
+        st.compactionPrimarySeq = undefined
         // Any compaction, ours or the user's: cancel pending work, clear counters, arm the loop guard.
         await runEffects(st, dispatch(st, { type: 'compact.completed' }), 'queue', 'compaction.ended')
         break
@@ -874,6 +922,7 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
         if (d.inputID !== undefined) st.ownIds.delete(d.inputID)
         st.lastStartedInput = undefined
         st.lastReason = undefined
+        st.compactionPrimarySeq = undefined
         st.compactionRunning = false
         // A handoff still being written for this compaction is moot (Esc, or the model failed).
         if (st.handoff !== null) st.handoff.cancelled = true
@@ -957,7 +1006,9 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
   const listen = async (): Promise<void> => {
     const firstWait = deps.resubscribeMs ?? RESUBSCRIBE_MS
     let wait = firstWait
-    let types: readonly string[] = [...BASE_EVENT_TYPES, ...EXTRA_EVENT_TYPES]
+    const fullTypes: readonly string[] = [...BASE_EVENT_TYPES, ...EXTRA_EVENT_TYPES]
+    let types = fullTypes
+    let preEventThrows = 0 // consecutive subscriptions that threw before delivering anything
     while (!controller.signal.aborted) {
       let received = false
       let threw = false
@@ -978,12 +1029,22 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
         if (!controller.signal.aborted) log('event-stream.error', { error: errMsg(err), note: 'listening again' }, 'warn')
       }
       if (controller.signal.aborted) return
-      // Only a subscription that THREW before delivering anything suggests a host that rejects the
-      // later event types (2.6.4 ignores unknown ones and subscribes to the rest). A stream that
-      // simply ended keeps the full list on every reconnect.
-      if (threw && !received && types.length > BASE_EVENT_TYPES.length) {
-        types = BASE_EVENT_TYPES
-        log('event-stream.fallback', { note: 'retrying without the interrupt, moved and deleted events' }, 'warn')
+      // Several subscriptions in a row that threw before delivering anything suggest a host that
+      // rejects the later event types (2.6.4 ignores unknown ones and subscribes to the rest); one
+      // hiccup, or a stream that simply ended, keeps the full list. The fallback is never permanent:
+      // after a connection that worked, the full list is tried again.
+      if (threw && !received) {
+        preEventThrows += 1
+        if (preEventThrows >= PRE_EVENT_THROWS_BEFORE_FALLBACK && types === fullTypes) {
+          types = BASE_EVENT_TYPES
+          log('event-stream.fallback', { throws: preEventThrows, note: 'retrying without the interrupt, moved and deleted events' }, 'warn')
+        }
+      } else {
+        preEventThrows = 0
+        if (types !== fullTypes) {
+          types = fullTypes
+          log('event-stream.retry-full', { note: 'a connection worked; trying the full event list again' })
+        }
       }
       await pause(wait)
       wait = Math.min(wait * 2, RESUBSCRIBE_MAX_MS)

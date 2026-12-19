@@ -111,6 +111,25 @@ describe('lost and stuck compactions', () => {
     expect(f.calls.compact.length).toBe(3) // paused
   })
 
+  test('a late failure for an abandoned (stuck) compaction is not pinned on the retry', async () => {
+    const { f, h } = await boot()
+    setCtx(f, HARD)
+    await f.fireStep(SESSION) // inbox_1
+    f.push({ type: 'session.compaction.started', data: { sessionID: SESSION, reason: 'manual', inputID: 'inbox_1' } })
+    await settle()
+    f.advance(11 * 60_000)
+    await f.fireStep(SESSION) // given up on (failure 1), then asks again: inbox_2
+    expect(f.calls.compact.length).toBe(2)
+    expect(h.state(SESSION)?.trigger.consecutiveFailures).toBe(1)
+    expect(h.state(SESSION)?.ownIds.has('inbox_1')).toBe(false)
+    failed(f, { inputID: 'inbox_1' }) // the late news about the first one
+    await settle()
+    expect(f.logOf('compaction.failed').at(-1)).toMatchObject({ own: false })
+    expect(h.state(SESSION)?.trigger.consecutiveFailures).toBe(1)
+    expect(h.state(SESSION)?.trigger.phase).toBe('compacting')
+    expect(h.state(SESSION)?.pending).toBe(true)
+  })
+
   test('a compaction that is merely slow is not given up on early', async () => {
     const { f, h } = await boot()
     setCtx(f, HARD)
@@ -195,6 +214,9 @@ describe('lost and stuck compactions', () => {
     await sleep(40)
     expect(f.logOf('event-stream.error')[0]).toMatchObject({ error: 'bus restarted' })
     expect(f.calls.subscribe.length).toBeGreaterThanOrEqual(2)
+    // one transient error before any event is not a reason to give up the later event types
+    for (const types of f.calls.subscribe) expect(types.length).toBe(7)
+    expect(f.logOf('event-stream.fallback').length).toBe(0)
     await h.cleanup()
     const n = f.calls.subscribe.length
     await sleep(60)
@@ -208,12 +230,31 @@ describe('lost and stuck compactions', () => {
       f.addSession(SESSION)
       f.rejectEventType = (t) => t === 'session.execution.interrupted' || t === 'session.moved' || t === 'session.deleted'
       await f.start()
-      await sleep(40)
+      await sleep(150)
       return { f }
     })()
-    expect(f.calls.subscribe.length).toBe(2)
-    expect(f.calls.subscribe[1]).toEqual(['session.step.ended', 'session.compaction.started', 'session.compaction.ended', 'session.compaction.failed'])
+    // three subscriptions with the full list throw, then the base list is used
+    expect(f.calls.subscribe.map((t) => t.length)).toEqual([7, 7, 7, 4])
+    expect(f.calls.subscribe[3]).toEqual(['session.step.ended', 'session.compaction.started', 'session.compaction.ended', 'session.compaction.failed'])
     expect(f.logOf('event-stream.fallback').length).toBe(1)
+    setCtx(f, HARD)
+    await f.stepEnded(SESSION)
+    expect(f.calls.compact.length).toBe(1)
+  })
+
+  test('the fallback is not permanent: after a base-list connection worked, the full list is tried again', async () => {
+    const f = makeFake({}, { version: '2.5.1' })
+    open.push(f)
+    f.addSession(SESSION)
+    f.rejectEventType = (t) => t === 'session.moved'
+    await f.start()
+    await sleep(150)
+    expect(f.calls.subscribe.at(-1)!.length).toBe(4)
+    f.rejectEventType = null // the host is fixed
+    f.endStream()
+    await sleep(60)
+    expect(f.logOf('event-stream.retry-full').length).toBe(1)
+    expect(f.calls.subscribe.at(-1)!.length).toBe(7)
     setCtx(f, HARD)
     await f.stepEnded(SESSION)
     expect(f.calls.compact.length).toBe(1)
@@ -278,6 +319,50 @@ describe('pending flag and busy flag', () => {
     f.messages.set(SESSION, [compactionMsg(), assistantMsg(usage(20_000, 100))])
     await f.fireStep(SESSION)
     expect(h.state(SESSION)?.trigger.loopGuard.baseline).toBe(20_100)
+  })
+
+  test('compaction.ended that arrives after the primary request already ran does not raise pending again (our compaction)', async () => {
+    const { f, h } = await boot()
+    setCtx(f, HARD)
+    await f.fireStep(SESSION)
+    f.push({ type: 'session.compaction.started', data: { sessionID: SESSION, reason: 'manual', inputID: 'inbox_1' } })
+    await settle()
+    await f.fireStep(SESSION) // the hook re-fire, held by pending
+    await f.fireModelRequest(SESSION, 'primary') // clears pending
+    expect(h.state(SESSION)?.pending).toBe(false)
+    f.push({ type: 'session.compaction.ended', data: { sessionID: SESSION, reason: 'manual', text: 'sum' } }) // the late event
+    await settle()
+    expect(h.state(SESSION)?.pending).toBe(false)
+    // so the first step after the compaction can set the loop-guard baseline
+    f.messages.set(SESSION, [compactionMsg(), assistantMsg(usage(20_000, 100))])
+    await f.fireStep(SESSION)
+    expect(h.state(SESSION)?.trigger.loopGuard.baseline).toBe(20_100)
+  })
+
+  test("the same for the user's /compact, whose re-fire was held by the busy mark", async () => {
+    const { f, h } = await boot()
+    setCtx(f, HARD)
+    f.push({ type: 'session.compaction.started', data: { sessionID: SESSION, reason: 'manual', inputID: 'user_1' } })
+    await settle()
+    await f.fireStep(SESSION) // held: compaction running
+    expect(f.calls.compact.length).toBe(0)
+    await f.fireModelRequest(SESSION, 'primary')
+    f.push({ type: 'session.compaction.ended', data: { sessionID: SESSION, reason: 'manual', text: 'sum' } })
+    await settle()
+    expect(h.state(SESSION)?.pending).toBe(false)
+    expect(h.state(SESSION)?.compactionRunning).toBe(false)
+  })
+
+  test('the other order (ended before the primary request, as seen live) still holds the flag until the request', async () => {
+    const { f, h } = await boot()
+    setCtx(f, HARD)
+    await f.fireStep(SESSION)
+    f.push({ type: 'session.compaction.started', data: { sessionID: SESSION, reason: 'manual', inputID: 'inbox_1' } })
+    f.push({ type: 'session.compaction.ended', data: { sessionID: SESSION, reason: 'manual', text: 'sum' } })
+    await settle()
+    expect(h.state(SESSION)?.pending).toBe(true)
+    await f.fireModelRequest(SESSION, 'primary')
+    expect(h.state(SESSION)?.pending).toBe(false)
   })
 
   test('while our request is pending neither path reads the context again', async () => {
@@ -365,6 +450,16 @@ describe('clashes with the user and OpenCode', () => {
     expect(f.logOf('soft.skip')[0]).toMatchObject({ why: 'background' })
     await f.fireIdle(SESSION) // the hook runs again when the work is done
     expect(f.calls.compact.length).toBe(1)
+  })
+
+  test('the idle hook does not read the context at all while a compaction is pending', async () => {
+    const { f } = await boot()
+    setCtx(f, HARD)
+    await f.fireStep(SESSION) // pending
+    const reads = f.logOf('measure').length
+    await f.fireIdle(SESSION, { replayStepEnded: false })
+    expect(f.logOf('measure').length).toBe(reads)
+    expect(f.logOf('soft.skip').at(-1)).toMatchObject({ why: 'pending' })
   })
 
   test('the hard path does not wait for background work', async () => {
@@ -499,6 +594,39 @@ describe('the handoff after a cancel', () => {
     await settle()
     slow.release()
     expect((await run).result).toBeUndefined()
+  })
+
+  test('cancelled while the git status is being read: the model is not even asked', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const { f } = await boot({}, '2.6.4', { deps: { git: async () => (await gate, '## main (clean)') } })
+    const run = f.runCompaction(SESSION)
+    await settle()
+    failed(f, { error: { type: 'aborted' } })
+    await settle()
+    release()
+    const out = await run
+    expect(out.result).toBeUndefined()
+    expect(f.calls.generate.length).toBe(0)
+    expect(f.logOf('handoff.discarded').length).toBe(1)
+  })
+
+  test('cancelled while the rules are being put: no result is handed back', async () => {
+    const { f } = await boot()
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    f.putImpl = () => gate
+    const run = f.runCompaction(SESSION)
+    await settle()
+    await sleep(20)
+    expect(f.calls.put.length).toBe(1)
+    failed(f, { error: { type: 'aborted' } })
+    await settle()
+    release()
+    const out = await run
+    expect(out.result).toBeUndefined()
+    expect(f.logOf('handoff.discarded').length).toBe(1)
+    expect(f.logOf('handoff.done').length).toBe(0)
   })
 
   test('a compaction that is not cancelled still writes everything', async () => {
@@ -674,6 +802,29 @@ describe('scope changes', () => {
     expect(f.calls.compact.length).toBe(0)
   })
 
+  test('a lookup that was in flight when the session moved does not cache its stale answer', async () => {
+    const { f, h } = await boot()
+    f.addSession('late')
+    setCtx(f, HARD, 'late')
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const realGet = f.ctx.session.get
+    f.ctx.session.get = async (input) => {
+      const info = await realGet(input)
+      await gate
+      return info // says "in scope": stale once the session has moved
+    }
+    const step = f.fireStep('late')
+    await settle()
+    f.push({ type: 'session.moved', data: { sessionID: 'late', location: { directory: '/x' }, projectID: 'p' } })
+    await settle()
+    release()
+    await step
+    expect(h.state('late')).toBeUndefined() // not cached
+    expect(f.calls.compact.length).toBe(0)
+    expect(f.logOf('scope.lookup-stale').length).toBe(1)
+  })
+
   test('paths are compared after following symlinks, whichever side holds the link', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ac-scope-'))
     const real = join(root, 'real')
@@ -793,6 +944,14 @@ describe('smaller corrections', () => {
     const compactionModel = { id: 'small-summariser', providerID: 'omlx' }
     await f.hooks.get('compaction')!({ sessionID: SESSION, model: compactionModel, messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }] }] })
     await f.fireModelRequest(SESSION, 'primary', MODEL) // the session kept its model
+    expect(f.logOf('model.changed-after-compaction').length).toBe(0)
+  })
+
+  test('a session with no model of its own gives no false "model changed" warning', async () => {
+    const { f } = await boot()
+    f.addSession('nomodel', { model: undefined })
+    await f.runCompaction('nomodel')
+    await f.fireModelRequest('nomodel', 'primary', MODEL)
     expect(f.logOf('model.changed-after-compaction').length).toBe(0)
   })
 
