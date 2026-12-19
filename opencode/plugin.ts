@@ -411,13 +411,6 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
   }
 
   const requestCompaction = async (st: SessionState, delivery: Delivery, via: string): Promise<void> => {
-    if (st.gone) {
-      // The session left this folder (or was deleted) while the decision was being made.
-      st.pending = false
-      st.ownRequested = false
-      log('compact.skipped', { sessionID: st.id, via, why: 'session-gone' }, 'warn')
-      return
-    }
     st.compactInFlight = true
     try {
       const item = await ctx.session.compact({ sessionID: st.id, delivery })

@@ -233,6 +233,18 @@ describe('pending flag and busy flag', () => {
     expect(h.state(SESSION)?.trigger.loopGuard.baseline).toBe(20_100)
   })
 
+  test("the same holds after the user's own /compact: a stale re-fire cannot set the baseline", async () => {
+    const { f, h } = await boot()
+    setCtx(f, HARD)
+    await f.replayCompaction(SESSION, { inputID: 'user_1', refireMessages: [userMsg('go'), assistantMsg(usage(HARD, 100))] })
+    expect(f.logOf('trigger.loop-guard').length).toBe(0)
+    expect(f.calls.compact.length).toBe(0)
+    await f.fireModelRequest(SESSION, 'primary')
+    f.messages.set(SESSION, [compactionMsg(), assistantMsg(usage(20_000, 100))])
+    await f.fireStep(SESSION)
+    expect(h.state(SESSION)?.trigger.loopGuard.baseline).toBe(20_100)
+  })
+
   test('while our request is pending neither path reads the context again', async () => {
     const { f } = await boot()
     setCtx(f, HARD)
