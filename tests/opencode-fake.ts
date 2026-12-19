@@ -64,7 +64,7 @@ export interface Fake {
   stateRoot: string
   env: Record<string, string | undefined>
   deps: Deps
-  hooks: Map<string, (e: any) => Promise<void>>
+  hooks: Map<string, (e: any) => Promise<void> | void>
   commands: Map<string, (inv: any) => Promise<void>>
   calls: {
     compact: Array<{ sessionID: string; delivery?: string }>
@@ -96,7 +96,7 @@ export interface Fake {
 export function makeFake(options: Record<string, unknown> = {}, extra: { version?: string; handle?: Fake } = {}): Fake {
   const stateRoot = mkdtempSync(join(tmpdir(), 'auto-compact-oc-'))
   const env: Record<string, string | undefined> = { XDG_STATE_HOME: stateRoot }
-  const hooks = new Map<string, (e: any) => Promise<void>>()
+  const hooks = new Map<string, (e: any) => Promise<void> | void>()
   const commands = new Map<string, (inv: any) => Promise<void>>()
   const calls: Fake['calls'] = { compact: [], generate: [], put: [], synthetic: [], get: [], storage: new Map() }
   const sessions = new Map<string, SessionInfo>()

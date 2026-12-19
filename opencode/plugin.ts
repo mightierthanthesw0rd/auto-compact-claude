@@ -127,7 +127,7 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSi
 const defaultGit = (cwd: string): Promise<string> => {
   const run = (args: string[]): Promise<string> =>
     new Promise((resolve, reject) => {
-      execFile('git', args, { cwd, timeout: GIT_TIMEOUT_MS }, (err, stdout, stderr) => {
+      execFile('git', args, { cwd, timeout: GIT_TIMEOUT_MS }, (err: Error | null, stdout: string, stderr: string) => {
         if (err !== null) reject(new Error(stderr.trim() || err.message))
         else resolve(stdout.trim())
       })
