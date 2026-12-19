@@ -24,7 +24,7 @@ describe('formatThresholds', () => {
   test('all defaults: every option marked (default), distances to both thresholds', () => {
     const text = formatThresholds({ config: normalizeConfig({}), tokens: 150_000, state: idle() })
     expect(text.split('\n')).toEqual([
-      'Auto-compact: context 150,000 tokens; trigger idle.',
+      'Context 150,000 tokens; trigger idle.',
       'Soft threshold: 200,000 tokens (default) — 50,000 to go',
       'Hard threshold: 350,000 tokens (default) — 200,000 to go',
       'Countdown: 20 s (default)',
@@ -56,7 +56,7 @@ describe('formatThresholds', () => {
 
   test('an unknown context size says so and shows no distances', () => {
     const text = formatThresholds({ config: normalizeConfig({}), tokens: null, state: idle() })
-    expect(text).toContain('context size unknown')
+    expect(text).toContain('Context size unknown')
     expect(text).toContain('Soft threshold: 200,000 tokens (default)\n')
     expect(text).not.toContain('to go')
     expect(text).not.toContain('passed')
@@ -139,7 +139,7 @@ describe('formatThresholds with the loop guard armed', () => {
       state: idle({ loopGuard: { armed: true, baseline: null } }),
     })
     expect(text.split('\n').slice(0, 3)).toEqual([
-      'Auto-compact: context 400,000 tokens; trigger idle; loop guard set — waits for the first turn end after the compaction.',
+      'Context 400,000 tokens; trigger idle; loop guard set — waits for the first turn end after the compaction.',
       'Soft threshold: 200,000 tokens (default) — passed (held by the loop guard)',
       'Hard threshold: 350,000 tokens (default) — passed (held by the loop guard)',
     ])
@@ -148,7 +148,7 @@ describe('formatThresholds with the loop guard armed', () => {
     const state = idle({ loopGuard: { armed: true, baseline: 220_000 } })
     const held = formatThresholds({ config: normalizeConfig({}), tokens: 260_000, state })
     expect(held.split('\n').slice(0, 3)).toEqual([
-      'Auto-compact: context 260,000 tokens; trigger idle; held by the loop guard until the context reaches 270,000 tokens.',
+      'Context 260,000 tokens; trigger idle; held by the loop guard until the context reaches 270,000 tokens.',
       'Soft threshold: 200,000 tokens (default) — passed (held by the loop guard)',
       'Hard threshold: 350,000 tokens (default) — 90,000 to go',
     ])

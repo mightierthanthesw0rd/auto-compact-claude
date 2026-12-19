@@ -1395,7 +1395,7 @@ describe('/auto-compact:thresholds', () => {
       text: string
     }
     expect(out.isTextDisplayOnly).toBe(true)
-    expect(out.text).toContain('context 142,310 tokens; trigger idle')
+    expect(out.text).toContain('Context 142,310 tokens; trigger idle')
     expect(out.text).toContain('Soft threshold: 190,000 tokens (default is 200,000) — 47,690 to go')
     expect(out.text).toContain('Hard threshold: 300,000 tokens (default is 350,000) — 157,690 to go')
     expect(out.text).toContain('Countdown: 20 s (default)')
@@ -1413,7 +1413,7 @@ describe('/auto-compact:thresholds', () => {
     await startSession(h)
     const out = (await h.fire('command.run', { command: THRESHOLDS_COMMAND, args: '' })) as { text: string }
     expect(out.text.split('\n')).toEqual([
-      'Auto-compact: context 142,310 tokens; trigger idle.',
+      'Context 142,310 tokens; trigger idle.',
       'Soft threshold: 190,000 tokens (default is 200,000) — 47,690 to go',
       'Hard threshold: 300,000 tokens (default is 350,000) — 157,690 to go',
       'Countdown: 20 s (default)',
@@ -1438,7 +1438,7 @@ describe('/auto-compact:thresholds', () => {
     h.register()
     await startSession(h)
     const out = (await h.fire('command.run', { command: THRESHOLDS_COMMAND, args: '' })) as { text: string }
-    expect(out.text).toContain('context size unknown')
+    expect(out.text).toContain('Context size unknown')
     expect(out.text).not.toContain('to go')
     expect(out.text).not.toContain('passed')
   })

@@ -74,7 +74,7 @@ export function formatThresholds(view: ThresholdsView): string {
   const lines: string[] = []
 
   lines.push(
-    `Auto-compact: context ${tokens === null ? 'size unknown' : `${group(tokens)} tokens`}; trigger ${describeTriggerState(state, c)}.`,
+    `Context ${tokens === null ? 'size unknown' : `${group(tokens)} tokens`}; trigger ${describeTriggerState(state, c)}.`,
   )
   lines.push(
     `Soft threshold: ${group(c.softThreshold)} tokens ${defaultMark(c.softThreshold, d.softThreshold)}${distance(tokens, c.softThreshold, state, c)}`,
