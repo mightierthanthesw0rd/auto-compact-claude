@@ -169,6 +169,26 @@ describe('lost and stuck compactions', () => {
     expect(f.calls.compact.length).toBe(1)
   })
 
+  test('a stream that ends cleanly with no events keeps all seven event types on every reconnect', async () => {
+    const { f } = await boot()
+    for (let i = 0; i < 3; i++) {
+      f.endStream()
+      await sleep(40)
+    }
+    expect(f.calls.subscribe.length).toBeGreaterThanOrEqual(4)
+    for (const types of f.calls.subscribe) expect(types.length).toBe(7)
+    expect(f.logOf('event-stream.fallback').length).toBe(0)
+    // the later types still work after the reconnects
+    f.addSession('mover', { location: { directory: '/elsewhere' } })
+    await f.stepEnded('mover')
+    f.sessions.set('mover', { id: 'mover', model: MODEL, location: { directory: DIR } })
+    f.push({ type: 'session.moved', data: { sessionID: 'mover', location: { directory: DIR }, projectID: 'p' } })
+    await settle()
+    setCtx(f, HARD, 'mover')
+    await f.stepEnded('mover')
+    expect(f.calls.compact).toEqual([{ sessionID: 'mover', delivery: 'steer' }])
+  })
+
   test('the event stream throwing is logged and listened to again; the wait grows but stops at cleanup', async () => {
     const { f, h } = await boot()
     f.failStream(new Error('bus restarted'))
@@ -216,6 +236,21 @@ describe('the loop-guard baseline on the hard path', () => {
     // The next step still sits at the hard threshold: 190,000 past the baseline, so it compacts.
     await f.fireStep(SESSION)
     expect(f.calls.compact.length).toBe(2)
+  })
+})
+
+describe('the loop-guard baseline on the soft (idle) path', () => {
+  test('is the prompt size without trailing tool output, as on the hard path', async () => {
+    const { f, h } = await boot()
+    f.generateReply = SAFE
+    setCtx(f, HARD)
+    await f.fireStep(SESSION)
+    await f.replayCompaction(SESSION, { inputID: 'inbox_1', refireMessages: [compactionMsg()] })
+    await f.fireModelRequest(SESSION, 'primary')
+    f.messages.set(SESSION, [compactionMsg(), assistantMsg(usage(20_000, 100), [toolPart('c1', 'read', 'x'.repeat(570_000))])])
+    await f.fireIdle(SESSION, { replayStepEnded: false })
+    expect(f.logOf('trigger.loop-guard').at(-1)).toMatchObject({ action: 'baseline', tokens: 20_100, baseline: 20_100 })
+    expect(h.state(SESSION)?.trigger.loopGuard.baseline).toBe(20_100)
   })
 })
 
@@ -437,6 +472,34 @@ describe('the handoff after a cancel', () => {
       expect(f.logOf('handoff.discarded')[0]).toMatchObject({ why: 'compaction-cancelled' })
     })
   }
+
+  test('an interrupt for another reason ("superseded", "inactivity") does not discard a good handoff', async () => {
+    for (const reason of ['superseded', 'inactivity']) {
+      const { f } = await boot()
+      const slow = slowReply()
+      f.generateReply = slow.reply
+      const run = f.runCompaction(SESSION)
+      await settle()
+      f.push({ type: 'session.execution.interrupted', data: { sessionID: SESSION, reason } })
+      await settle()
+      slow.release()
+      expect((await run).result?.summary).toContain('## Handoff')
+      expect(existsSync(join(dirOf(f), 'handoff.md'))).toBe(true)
+      expect(f.logOf('handoff.discarded').length).toBe(0)
+    }
+  })
+
+  test('a "shutdown" interrupt does discard it', async () => {
+    const { f } = await boot()
+    const slow = slowReply()
+    f.generateReply = slow.reply
+    const run = f.runCompaction(SESSION)
+    await settle()
+    f.push({ type: 'session.execution.interrupted', data: { sessionID: SESSION, reason: 'shutdown' } })
+    await settle()
+    slow.release()
+    expect((await run).result).toBeUndefined()
+  })
 
   test('a compaction that is not cancelled still writes everything', async () => {
     const { f } = await boot()

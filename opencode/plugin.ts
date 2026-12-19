@@ -559,7 +559,9 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
         log('soft.skip', { sessionID: st.id, why: 'prompt-arrived', tokens: m.tokens })
         return
       }
-      const effects = dispatch(st, { type: 'turn.complete', isMainAgent: true, tokens: m.tokens, nowMs: now() })
+      // As on the hard path: the loop guard's baseline is the prompt size without trailing tool output.
+      const needsBaseline = st.trigger.loopGuard.armed && st.trigger.loopGuard.baseline === null
+      const effects = dispatch(st, { type: 'turn.complete', isMainAgent: true, tokens: needsBaseline ? m.measured : m.tokens, nowMs: now() })
       await runEffects(st, effects, 'queue', 'idle')
     } catch (err) {
       log('error', { where: 'idle-hook', error: errMsg(err) })
@@ -890,8 +892,10 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
         break
       }
       case 'session.execution.interrupted':
-        // Esc: a safety check in progress stops, and a handoff still being written is discarded.
-        if (st.handoff !== null) st.handoff.cancelled = true
+        // A safety check in progress stops, whatever the reason. A handoff still being written is
+        // discarded only for a user or shutdown interrupt: Esc on a compaction also arrives as
+        // compaction.failed, and a "superseded" or "inactivity" interrupt must not throw away a good one.
+        if (st.handoff !== null && (d.reason === 'user' || d.reason === 'shutdown')) st.handoff.cancelled = true
         await cancelCheck(st, 'interrupt')
         break
       default:
@@ -956,6 +960,7 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
     let types: readonly string[] = [...BASE_EVENT_TYPES, ...EXTRA_EVENT_TYPES]
     while (!controller.signal.aborted) {
       let received = false
+      let threw = false
       try {
         const subscription = ctx.event.subscribe({ types, signal: controller.signal })
         for await (const event of subscription) {
@@ -969,10 +974,14 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
         }
         if (!controller.signal.aborted) log('event-stream.end', { note: 'the event stream ended; listening again' }, 'warn')
       } catch (err) {
+        threw = true
         if (!controller.signal.aborted) log('event-stream.error', { error: errMsg(err), note: 'listening again' }, 'warn')
       }
       if (controller.signal.aborted) return
-      if (!received && types.length > BASE_EVENT_TYPES.length) {
+      // Only a subscription that THREW before delivering anything suggests a host that rejects the
+      // later event types (2.6.4 ignores unknown ones and subscribes to the rest). A stream that
+      // simply ended keeps the full list on every reconnect.
+      if (threw && !received && types.length > BASE_EVENT_TYPES.length) {
         types = BASE_EVENT_TYPES
         log('event-stream.fallback', { note: 'retrying without the interrupt, moved and deleted events' }, 'warn')
       }
