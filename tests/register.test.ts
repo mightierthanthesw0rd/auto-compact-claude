@@ -45,7 +45,9 @@ mock.module('claude-code', () => ({
   },
 }))
 
-const { register, PLUGIN_VERSION, PAUSE_COMMAND, COMPACT_LAUNCH_DELAY_MS } = await import('../hooks/register')
+const { register, PLUGIN_VERSION, PAUSE_COMMAND, THRESHOLDS_COMMAND, COMPACT_LAUNCH_DELAY_MS } = await import(
+  '../hooks/register'
+)
 
 // The hooks runtime provides `h` (the JSX factory) as a global; bun has no such
 // global, so the ui.render tests would hit a ReferenceError. Install a plain-data
@@ -378,7 +380,12 @@ function createHarness(): Harness {
   }
 
   const fire = async (pattern: string, e: unknown): Promise<unknown> => {
-    const entry = captured.find((c) => c.pattern === pattern)
+    // A hook with a `command` matcher (pause, thresholds) only answers its own command.
+    const entry = captured.find(
+      (c) =>
+        c.pattern === pattern &&
+        (c.matcher?.command === undefined || c.matcher.command === (e as { command?: unknown }).command),
+    )
     if (entry === undefined) throw new Error(`no hook registered for ${pattern}`)
     const next = async (nextE?: unknown): Promise<unknown> => {
       h.nextCalls.push({ pattern, e: nextE })
@@ -1373,5 +1380,235 @@ describe('Path 1 and Path 2 adapter interactions (T-5, T-6, M-2, M-4, S-3)', () 
     })
     expect(a2.messages).toHaveLength(2)
     expect(linesWith(h, /path=loop-guard-fallback/)).toHaveLength(1)
+  })
+})
+
+describe('/auto-compact:thresholds', () => {
+  test('answers with display-only text and starts no model turn, no fork and no compaction', async () => {
+    const h = createHarness()
+    h.usageTokens = 142_310
+    h.register({ softThreshold: 190_000, hardThreshold: 300_000 })
+    await startSession(h)
+
+    const out = (await h.fire('command.run', { command: THRESHOLDS_COMMAND, args: '' })) as {
+      isTextDisplayOnly: boolean
+      text: string
+    }
+    expect(out.isTextDisplayOnly).toBe(true)
+    expect(out.text).toContain('context 142,310 tokens; trigger idle')
+    expect(out.text).toContain('Soft threshold: 190,000 tokens (default is 200,000) — 47,690 to go')
+    expect(out.text).toContain('Hard threshold: 300,000 tokens (default is 350,000) — 157,690 to go')
+    expect(out.text).toContain('Countdown: 20 s (default)')
+    expect(out.text).toContain('/config')
+    // The host's next() was not called, so the command never reaches the model.
+    expect(h.nextCalls.filter((c) => c.pattern === 'command.run')).toHaveLength(0)
+    expect(h.forkCalls).toHaveLength(0)
+    expect(h.commandCalls).toHaveLength(0)
+  })
+
+  test('shows the sample output for a documented config (for the report)', async () => {
+    const h = createHarness()
+    h.usageTokens = 142_310
+    h.register({ softThreshold: 190_000, hardThreshold: 300_000 })
+    await startSession(h)
+    const out = (await h.fire('command.run', { command: THRESHOLDS_COMMAND, args: '' })) as { text: string }
+    expect(out.text.split('\n')).toEqual([
+      'Auto-compact: context 142,310 tokens; trigger idle.',
+      'Soft threshold: 190,000 tokens (default is 200,000) — 47,690 to go',
+      'Hard threshold: 300,000 tokens (default is 350,000) — 157,690 to go',
+      'Countdown: 20 s (default)',
+      'Loop guard: 50,000 tokens (default)',
+      'Retry after a not-now: 3 turn ends (default) or 5 minutes (default)',
+      'To change a value, run /config and search for "auto-compact". A change reloads the plugin in every open session: it resumes a paused auto-compact and clears the loop guard, any not-now wait and a running countdown.',
+    ])
+  })
+
+  test('reports the live trigger state: paused after the pause command', async () => {
+    const h = createHarness()
+    h.register()
+    await startSession(h)
+    await h.fire('command.run', { command: PAUSE_COMMAND, args: '' })
+    const out = (await h.fire('command.run', { command: THRESHOLDS_COMMAND, args: '' })) as { text: string }
+    expect(out.text).toContain('trigger paused (/auto-compact:pause to resume)')
+  })
+
+  test('says the size is unknown when usage cannot be read', async () => {
+    const h = createHarness()
+    h.usageTokens = Number.NaN
+    h.register()
+    await startSession(h)
+    const out = (await h.fire('command.run', { command: THRESHOLDS_COMMAND, args: '' })) as { text: string }
+    expect(out.text).toContain('context size unknown')
+    expect(out.text).not.toContain('to go')
+    expect(out.text).not.toContain('passed')
+  })
+
+  test('with no screen attached it passes through to the host untouched', async () => {
+    const h = createHarness()
+    h.register()
+    await h.fire('session.start', { isInteractive: false, surface: null, cwd: '/repo' })
+    const e = { command: THRESHOLDS_COMMAND, args: '' }
+    await h.fire('command.run', e)
+    expect(h.nextCalls.filter((c) => c.pattern === 'command.run')).toEqual([{ pattern: 'command.run', e }])
+  })
+})
+
+describe('notice after a compaction the plugin started', () => {
+  const NOTICE = 'auto-compact: compacted at 360k tokens; handoff saved (/auto-compact:thresholds for settings)'
+  const noticeAtomValue = (): unknown => atomStore.get('auto-compact:notice')
+  const bandTexts = async (h: Harness): Promise<string[]> =>
+    textsOf(await h.fire('ui.render', { component: 'AbovePrompt', props: { hasSurvey: false } }))
+  const ownCompaction = (h: Harness, trigger: CompactInput['trigger'] = 'manual'): void => {
+    h.commandBehavior = async () => {
+      await h.fireCompact({ trigger, messages: TURN_END_MESSAGES })
+      return { exitCode: 0, text: 'Compacted.' }
+    }
+  }
+  // Drives the plugin's own trigger: a turn end above the hard threshold, then the launch timer.
+  const runTrigger = async (h: Harness, resultRe: RegExp): Promise<void> => {
+    await endMainTurn(h, 't1')
+    await h.advanceMs(COMPACT_LAUNCH_DELAY_MS)
+    await h.waitForLine(resultRe)
+    await h.flush()
+  }
+  const setup = async (): Promise<Harness> => {
+    const h = createHarness()
+    h.usageTokens = 360_000
+    h.register({ countdownSeconds: 0 })
+    await startSession(h)
+    return h
+  }
+
+  test('shown in the band after the handoff stood, and not before', async () => {
+    const h = await setup()
+    ownCompaction(h)
+    expect(await bandTexts(h)).toEqual([])
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    expect(noticeAtomValue()).toBe(NOTICE)
+    expect(await bandTexts(h)).toEqual([NOTICE])
+    expect(h.toasts).toHaveLength(0)
+  })
+
+  test('the token figure is the size the trigger decided on, rounded like the countdown banner', async () => {
+    const h = createHarness()
+    h.usageTokens = 312_600
+    h.register({ countdownSeconds: 0, hardThreshold: 300_000 })
+    await startSession(h)
+    ownCompaction(h)
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    // The context shrinks during the compaction; the notice still names the size that triggered it.
+    expect(noticeAtomValue()).toBe(
+      'auto-compact: compacted at 313k tokens; handoff saved (/auto-compact:thresholds for settings)',
+    )
+  })
+
+  test('says so when the handoff stood but the file was not saved', async () => {
+    const h = await setup()
+    h.fsFail.write = () => true
+    ownCompaction(h)
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    expect(noticeAtomValue()).toBe(
+      'auto-compact: compacted at 360k tokens; handoff in the new context only, not saved to a file (/auto-compact:thresholds for settings)',
+    )
+  })
+
+  test('a typed /compact and the engine auto-compaction show nothing', async () => {
+    const h = await setup()
+    await h.fireCompact({ trigger: 'manual', messages: TURN_END_MESSAGES })
+    await h.fireCompact({ trigger: 'auto', messages: TURN_END_MESSAGES })
+    await h.flush()
+    expect(noticeAtomValue() ?? null).toBeNull()
+    expect(await bandTexts(h)).toEqual([])
+  })
+
+  test('a fallback to the built-in summary shows no notice (its own toast covers it)', async () => {
+    const h = await setup()
+    h.forkImpl = async () => ({ isAnswered: false, reason: 'empty-reply', usage: ZERO_USAGE })
+    ownCompaction(h)
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    expect(h.toasts).toEqual(['auto-compact: handoff failed (empty-reply); used built-in compaction'])
+    expect(noticeAtomValue() ?? null).toBeNull()
+    expect(await bandTexts(h)).toEqual([])
+  })
+
+  test('a no-screen pass-through while the plugin runs its own compaction shows no notice', async () => {
+    const h = createHarness()
+    h.surfaces = ['desktop-1']
+    h.usageTokens = 360_000
+    h.register({ countdownSeconds: 0 })
+    await h.fire('session.start', { isInteractive: false, surface: 'desktop', cwd: '/repo' })
+    h.commandBehavior = async () => {
+      h.surfaces = []
+      await h.fireCompact({ trigger: 'manual', messages: [] })
+      return { exitCode: 0, text: 'Compacted.' }
+    }
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    expect(noticeAtomValue() ?? null).toBeNull()
+  })
+
+  test('a refused command shows no notice', async () => {
+    const h = await setup()
+    h.commandBehavior = async () => ({ exitCode: 1, text: 'refused' })
+    await runTrigger(h, /event=trigger\.command .*result=refused/)
+    expect(noticeAtomValue() ?? null).toBeNull()
+  })
+
+  test('a command that compacts nothing shows no notice', async () => {
+    const h = await setup()
+    h.commandBehavior = async () => ({ exitCode: 0, text: 'nothing happened' })
+    await runTrigger(h, /event=trigger\.command .*result=no-compaction/)
+    expect(noticeAtomValue() ?? null).toBeNull()
+  })
+
+  test('an Escape abort shows no notice', async () => {
+    const h = await setup()
+    h.forkImpl = async () => ({ isAnswered: false, reason: 'aborted', usage: ZERO_USAGE })
+    h.commandBehavior = async () => {
+      await h.fireCompact({ trigger: 'manual', messages: TURN_END_MESSAGES })
+      return { exitCode: 0, text: 'cancelled' }
+    }
+    await runTrigger(h, /event=trigger\.command .*result=aborted/)
+    expect(noticeAtomValue() ?? null).toBeNull()
+  })
+
+  test('cleared at the next main-agent turn start; a subagent turn start leaves it', async () => {
+    const h = await setup()
+    ownCompaction(h)
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    expect(noticeAtomValue()).toBe(NOTICE)
+
+    await h.fire('turn.start', { text: 'sub', turnId: 'x1', agentId: 'agent-1' })
+    expect(noticeAtomValue()).toBe(NOTICE)
+
+    await h.fire('turn.start', { text: 'next', turnId: 't2' })
+    expect(noticeAtomValue()).toBeNull()
+    expect(await bandTexts(h)).toEqual([])
+  })
+
+  for (const reason of ['clear', 'resume', 'unload'] as const) {
+    test(`cleared when the session ends with reason "${reason}"`, async () => {
+      const h = await setup()
+      ownCompaction(h)
+      await runTrigger(h, /event=trigger\.command .*result=ran/)
+      expect(noticeAtomValue()).toBe(NOTICE)
+      await h.fire('session.end', { reason, sessionId: 's1', resume: {} as never })
+      expect(noticeAtomValue()).toBeNull()
+    })
+  }
+
+  test('a fresh load clears a notice left in the store by the previous load', async () => {
+    const h = createHarness()
+    h.register()
+    atomStore.set('auto-compact:notice', 'stale notice')
+    await startSession(h)
+    expect(noticeAtomValue()).toBeNull()
+  })
+
+  test('the notice sits below the paused line in the band', async () => {
+    const h = await setup()
+    ownCompaction(h)
+    await runTrigger(h, /event=trigger\.command .*result=ran/)
+    await h.fire('command.run', { command: PAUSE_COMMAND, args: '' })
+    expect(await bandTexts(h)).toEqual(['auto-compact: paused (/auto-compact:pause to resume)', NOTICE])
   })
 })

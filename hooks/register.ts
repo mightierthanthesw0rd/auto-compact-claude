@@ -40,6 +40,7 @@ import {
   formatTriggerStateLine,
 } from './lib/log'
 import { HANDOFF_PROMPT_TEMPLATE, SAFETY_CHECK_PROMPT_TEMPLATE } from './lib/prompts'
+import { formatCompactNotice, formatThresholds } from './lib/thresholds'
 import type { TriggerConfig, TriggerEffect, TriggerEvent, TriggerState } from './lib/trigger'
 import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
 
@@ -49,11 +50,12 @@ import { createInitialState, normalizeConfig, stepTrigger } from './lib/trigger'
 // this file, and every `$.env.get(...)` call to spell its env-var name as an inline
 // string literal. Keep all `$` helpers top-level here and keep pure logic in hooks/lib/.
 
-export const PLUGIN_VERSION = '1.0.0'
+export const PLUGIN_VERSION = '1.1.0'
 export const SAFETY_CHECK_TIMEOUT_MS = 30_000
 export const HANDOFF_TIMEOUT_MS = 240_000
 export const COMPACT_LAUNCH_DELAY_MS = 1_000
 export const PAUSE_COMMAND = 'auto-compact:pause'
+export const THRESHOLDS_COMMAND = 'auto-compact:thresholds'
 
 const GIT_TIMEOUT_MS = 5_000
 const WRITING_BANNER = 'auto-compact: writing the handoff…'
@@ -62,6 +64,8 @@ type Api = EngineInterface
 type CompactNext = (e: SessionCompactInput) => Promise<SessionCompactResult>
 
 const bannerAtom = atom({ plugin: 'auto-compact', key: 'banner' } as const, null)
+// The one-line notice shown after the plugin's own trigger compacted and its handoff stood.
+const noticeAtom = atom({ plugin: 'auto-compact', key: 'notice' } as const, null)
 
 let cfg: TriggerConfig = normalizeConfig({})
 let loadId = '0000'
@@ -72,7 +76,11 @@ let compactCallSeq = 0
 let ownCompactActive = false
 let ownCompactSawCompaction = false
 let ownCompactAborted = false
+// Set only where the plugin's own handoff stood (not on a fallback or a no-surface
+// pass-through, which also set ownCompactSawCompaction): whether its file was saved.
+let ownCompactHandoff: { saved: boolean } | null = null
 let triggerBannerText: string | null = null
+let noticeShown = false
 
 let triggerState: TriggerState = createInitialState()
 let countdownTimer: Timer | null = null
@@ -129,6 +137,21 @@ async function setBanner($: Api, text: string | null): Promise<void> {
     await update($, bannerAtom, () => text)
   } catch {
     // UI state updates are best-effort.
+  }
+}
+
+async function setNotice($: Api, text: string | null): Promise<void> {
+  try {
+    await update($, noticeAtom, () => text)
+  } catch {
+    // UI state updates are best-effort.
+  }
+}
+
+async function clearNotice($: Api): Promise<void> {
+  if (noticeShown) {
+    noticeShown = false
+    await setNotice($, null)
   }
 }
 
@@ -342,6 +365,9 @@ async function runCompactCommand($: Api): Promise<void> {
   ownCompactActive = true
   ownCompactSawCompaction = false
   ownCompactAborted = false
+  ownCompactHandoff = null
+  // The context size the trigger decided on, for the notice.
+  const decidedTokens = triggerState.lastTokens
   let refused = false
   let detail: string | undefined
   try {
@@ -361,8 +387,11 @@ async function runCompactCommand($: Api): Promise<void> {
 
   const compacted = ownCompactSawCompaction
   const aborted = ownCompactAborted
+  // Assigned inside session.compact while the command ran; the cast undoes the null narrowing above.
+  const handoff = ownCompactHandoff as { saved: boolean } | null
   ownCompactSawCompaction = false
   ownCompactAborted = false
+  ownCompactHandoff = null
 
   if (compacted) {
     debug($, () =>
@@ -372,6 +401,12 @@ async function runCompactCommand($: Api): Promise<void> {
       }),
     )
     await dispatchTrigger($, { type: 'command.finished', compacted: true, refused: false })
+    // Tell the person only when the plugin's own handoff stood: a fallback to the
+    // built-in summary already shows its own toast.
+    if (handoff !== null) {
+      noticeShown = true
+      await setNotice($, formatCompactNotice(decidedTokens, handoff.saved))
+    }
     return
   }
 
@@ -966,7 +1001,10 @@ async function handleSessionCompact(
         })
         const out: SessionMessage[] = [handoffMsg, ...trailing.midTurnSuffix]
         if (e.trigger === 'auto') perTurnCompactions += 1
-        if (ownCompactActive) ownCompactSawCompaction = true
+        if (ownCompactActive) {
+          ownCompactSawCompaction = true
+          ownCompactHandoff = { saved: persisted.handoffSaved }
+        }
         cancelCompactDelaySilent()
         await dispatchTrigger($, { type: 'compact.completed' })
         debug($, () =>
@@ -1004,7 +1042,9 @@ export const register: Register = (on, options) => {
   ownCompactActive = false
   ownCompactSawCompaction = false
   ownCompactAborted = false
+  ownCompactHandoff = null
   triggerBannerText = null
+  noticeShown = false
   triggerState = createInitialState()
 
   on('session.start', async ($, e, next) => {
@@ -1014,6 +1054,8 @@ export const register: Register = (on, options) => {
       triggerBannerText = null
       await setBanner($, null)
     }
+    // A stale notice can survive a hot reload in the atom store: this load has no notice.
+    await setNotice($, null)
     debug($, () =>
       formatLoadLine(loadId, {
         version: PLUGIN_VERSION,
@@ -1033,6 +1075,7 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       perTurnCompactions = 0
+      await clearNotice($)
       if (await active($)) {
         try {
           if (cancelCompactDelaySilent() && triggerState.phase === 'compacting') {
@@ -1118,6 +1161,19 @@ export const register: Register = (on, options) => {
     }
   })
 
+  on('command.run', { command: THRESHOLDS_COMMAND }, async ($, e, next) => {
+    if (!(await active($))) return next(e)
+    let tokens: number | null = null
+    try {
+      const usage = await $.session.usage()
+      const raw = usage.context.tokens
+      if (typeof raw === 'number' && Number.isFinite(raw)) tokens = raw
+    } catch {
+      tokens = null
+    }
+    return { isTextDisplayOnly: true, text: formatThresholds({ config: cfg, tokens, state: triggerState }) }
+  })
+
   on('session.end', async ($, e, next) => {
     try {
       if (e.reason === 'clear' || e.reason === 'resume') {
@@ -1126,6 +1182,7 @@ export const register: Register = (on, options) => {
         cancelCompactDelaySilent()
         debug($, () => formatTriggerResetLine(loadId, { reason: e.reason, wasPaused }))
         await dispatchTrigger($, { type: 'session.reset' })
+        await clearNotice($)
       } else if (e.reason === 'unload') {
         const wasPaused = triggerState.paused
         cancelCountdownAndLog($)
@@ -1133,6 +1190,7 @@ export const register: Register = (on, options) => {
         abortSafetyCheck()
         triggerBannerText = null
         await setBanner($, null)
+        await clearNotice($)
         debug($, () => formatTriggerResetLine(loadId, { reason: 'unload', wasPaused }))
       }
     } catch {
@@ -1145,12 +1203,14 @@ export const register: Register = (on, options) => {
     if (!(await active($))) return next(e)
     const banner = await read($, bannerAtom)
     const paused = pausedLine(triggerState)
-    if (e.props.hasSurvey || (banner === null && paused === null)) return next(e)
+    const notice = await read($, noticeAtom)
+    if (e.props.hasSurvey || (banner === null && paused === null && notice === null)) return next(e)
 
     const { Box, Text } = $.ui.resolve(e)
     const rows: unknown[] = []
     if (banner !== null) rows.push(h(Text, { color: 'warning' }, banner))
     if (paused !== null) rows.push(h(Text, { color: 'warning' }, paused))
+    if (notice !== null) rows.push(h(Text, { color: 'success' }, notice))
     const band = h(Box, { flexDirection: 'column' }, ...rows)
     return band !== null && typeof band === 'object' ? band : next(e)
   })
