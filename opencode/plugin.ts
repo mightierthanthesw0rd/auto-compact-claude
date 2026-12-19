@@ -381,6 +381,10 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       log('hard.skip', { sessionID: st.id, via, why: 'pending', tokens: m.tokens })
       return
     }
+    if (st.trigger.paused && m.tokens >= cfg.hardThreshold) {
+      log('hard.skip', { sessionID: st.id, via, why: 'paused', tokens: m.tokens })
+      return
+    }
     const loop = st.trigger.loopGuard
     const needsBaseline = loop.armed && loop.baseline === null
     // Step ends are not turn ends: below the hard threshold only the loop guard's first
@@ -412,6 +416,10 @@ export async function createPlugin(ctx: PluginContext, deps: Deps = {}): Promise
       if (m === 'error' || m === null) return
       if (st.pending) {
         log('soft.skip', { sessionID: st.id, why: 'pending', tokens: m.tokens })
+        return
+      }
+      if (st.trigger.paused && m.tokens >= cfg.softThreshold) {
+        log('soft.skip', { sessionID: st.id, why: 'paused', tokens: m.tokens })
         return
       }
       const effects = dispatch(st, { type: 'turn.complete', isMainAgent: true, tokens: m.tokens, nowMs: now() })

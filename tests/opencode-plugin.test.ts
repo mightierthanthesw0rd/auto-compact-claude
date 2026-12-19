@@ -505,6 +505,8 @@ describe('pause and resume', () => {
     await f.fireIdle(SESSION)
     expect(f.calls.compact.length).toBe(0)
     expect(f.calls.generate.length).toBe(0)
+    expect(f.logOf('hard.skip').at(-1)).toMatchObject({ why: 'paused' })
+    expect(f.logOf('soft.skip').at(-1)).toMatchObject({ why: 'paused' })
 
     await run(f)
     expect(h.state(SESSION)?.trigger.paused).toBe(false)
