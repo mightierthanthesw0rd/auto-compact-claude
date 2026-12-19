@@ -59,7 +59,7 @@ const textChars = (value: unknown): number => {
 // Characters of a tool part's result (a completed result, or the body of an error).
 export const toolResultChars = (part: AssistantPart): number => {
   if (part.type !== 'tool' || part.state === undefined) return 0
-  return textChars(part.state.content)
+  return textChars(part.state.content) + textChars(part.state.error)
 }
 
 // Characters of everything a message adds to the next prompt (used for messages after the

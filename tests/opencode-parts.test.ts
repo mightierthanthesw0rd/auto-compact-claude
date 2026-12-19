@@ -2,13 +2,13 @@
 // rendering and trimming, reply parsing, file paths and the options.
 
 import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { persistHandoff, readRules, sanitiseSessionId, sessionDir, stateRoot } from '../opencode/files'
+import { persistHandoff, readRules, sanitiseSessionId, sessionDir, stateRoot, writeAtomic } from '../opencode/files'
 import { CHARS_PER_TOKEN, measureContext, messagesOf } from '../opencode/measure'
-import { OC_DEFAULT_HARD, OC_DEFAULT_SOFT, resolveOptions } from '../opencode/options'
+import { MAX_TIMEOUT_MS, OC_DEFAULT_HARD, OC_DEFAULT_SOFT, resolveOptions } from '../opencode/options'
 import { buildSummary, parseHandoffReply, stripBeforeFirstHeading } from '../opencode/reply'
 import {
   fitTranscript,
@@ -47,6 +47,21 @@ describe('measureContext', () => {
     expect(m?.trailingChars).toBe(3_300)
     expect(m?.trailing).toBe(1_100)
     expect(m?.after).toBe(1)
+  })
+
+  test('the body of a failed tool call counts too (state.error), in the measured message and after it', () => {
+    const failed = (id: string, chars: number) => ({
+      type: 'tool',
+      id,
+      name: 'bash',
+      state: { status: 'error', error: [{ type: 'text', text: 'e'.repeat(chars) }] },
+    })
+    const m = measureContext([assistantMsg(usage(5_000, 0), [failed('c1', 3_000)]), assistantMsg(undefined, [failed('c2', 600)])])
+    expect(m?.trailingChars).toBe(3_600)
+    expect(m?.trailing).toBe(1_200)
+    // a string error and an error object are counted too
+    const odd = measureContext([assistantMsg(usage(1_000, 0), [{ type: 'tool', id: 'c', name: 'x', state: { status: 'error', error: 'boom'.repeat(30) } }])])
+    expect(odd?.trailingChars).toBe(120)
   })
 
   test('right after a compaction there is no measurement (unknown, not zero)', () => {
@@ -170,6 +185,41 @@ describe('fitTranscript', () => {
     expect(out).toContain('earlier messages left out')
   })
 
+  test('inputs of tool calls are the second tier: trimmed before any message is dropped', () => {
+    const msgs = renderHookMessages([
+      { role: 'user', content: [{ type: 'text', text: 'write the file' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'w1', name: 'write', input: { path: 'big.ts', body: `HEAD${'b'.repeat(400_000)}TAIL` } }] },
+      { role: 'tool', content: [{ type: 'tool-result', id: 'w1', name: 'write', result: { type: 'text', value: 'ok' } }] },
+      { role: 'user', content: [{ type: 'text', text: 'thanks' }] },
+    ])
+    const fit = fitTranscript(msgs, 50_000)
+    expect(fit.chars).toBeLessThanOrEqual(50_000)
+    expect(fit.droppedMessages).toBe(0)
+    const out = joinTranscript(fit.messages)
+    expect(out).toContain('write the file')
+    expect(out).toContain('tool_use write (w1): ')
+    expect(out).toContain('characters of this tool input trimmed to fit')
+    expect(out).toContain('thanks')
+  })
+
+  test('the result never exceeds the budget, even with one huge message that cannot be dropped', () => {
+    const msgs = renderHookMessages([{ role: 'user', content: [{ type: 'text', text: `START${'u'.repeat(500_000)}END` }] }])
+    const fit = fitTranscript(msgs, 20_000)
+    expect(fit.chars).toBeLessThanOrEqual(20_000)
+    expect(joinTranscript(fit.messages).length).toBeLessThanOrEqual(20_000)
+    const out = joinTranscript(fit.messages)
+    expect(out).toContain('START')
+    expect(out).toContain('END')
+    // dropping leaves a marker; the clamp still holds with it
+    const many = renderHookMessages([
+      ...Array.from({ length: 50 }, (_, i) => ({ role: 'user', content: [{ type: 'text', text: `m${i}-${'x'.repeat(1_000)}` }] })),
+      { role: 'user', content: [{ type: 'text', text: `LAST${'y'.repeat(200_000)}` }] },
+    ])
+    const fit2 = fitTranscript(many, 30_000)
+    expect(fit2.chars).toBeLessThanOrEqual(30_000)
+    expect(fit2.droppedMessages).toBeGreaterThan(0)
+  })
+
   test('tailTranscript keeps the newest messages within the budget and clips tool results', () => {
     const msgs = renderSessionMessages([
       userMsg(`OLD-MESSAGE${'o'.repeat(5_000)}`),
@@ -264,6 +314,18 @@ describe('state files', () => {
     expect(existsSync(join(dir, 'handoff.prev1.md'))).toBe(true)
   })
 
+  test('writeAtomic replaces the file in one rename and leaves the old text when the write fails', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ac-files-'))
+    const target = join(dir, 'handoff.md')
+    writeAtomic(target, 'first')
+    writeAtomic(target, 'second')
+    expect(readFileSync(target, 'utf8')).toBe('second')
+    expect(readdirSync(dir)).toEqual(['handoff.md']) // no temporary file left behind
+    mkdirSync(`${target}.tmp`) // the temporary name is taken by a folder: the write fails
+    expect(() => writeAtomic(target, 'third')).toThrow()
+    expect(readFileSync(target, 'utf8')).toBe('second')
+  })
+
   test('a write that cannot happen is reported, not thrown', () => {
     const file = join(mkdtempSync(join(tmpdir(), 'ac-files-')), 'plain')
     writeFileSync(file, 'x')
@@ -295,6 +357,17 @@ describe('options', () => {
     expect(trigger.loopGuardTokens).toBe(5_000)
     expect(oc.handoffTimeoutMs).toBe(480_000)
     expect(oc.includeReasoning).toBe(true)
+  })
+
+  test('a timeout too large for setTimeout is clamped to one hour (it would fire at once otherwise)', () => {
+    const { oc } = resolveOptions({ handoffTimeoutMs: 2 ** 40, safetyTimeoutMs: 3_000_000_000 })
+    expect(oc.handoffTimeoutMs).toBe(MAX_TIMEOUT_MS)
+    expect(oc.safetyTimeoutMs).toBe(MAX_TIMEOUT_MS)
+    expect(resolveOptions({ handoffTimeoutMs: 90_000 }).oc.handoffTimeoutMs).toBe(90_000)
+  })
+
+  test('the resume command named in the self-pause notice is the OpenCode command', () => {
+    expect(resolveOptions(undefined).trigger.resumeCommand).toBe('/auto-compact-pause')
   })
 })
 

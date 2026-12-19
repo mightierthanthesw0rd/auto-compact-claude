@@ -7,7 +7,7 @@
 // its own XDG variables (an isolated test server) keeps its files to itself. It defaults to
 // ~/.local/state, as the XDG spec says.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -51,6 +51,23 @@ export function readRules(dir: string): { text: string; readable: boolean; error
   }
 }
 
+// Writes a file so a crash or a full disk never leaves half of it: the text goes to a
+// temporary file next to the target, which then replaces the target in one rename.
+export function writeAtomic(path: string, data: string): void {
+  const tmp = `${path}.tmp`
+  try {
+    writeFileSync(tmp, data)
+    renameSync(tmp, path)
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {
+      // best effort
+    }
+    throw err
+  }
+}
+
 // Rotates the snapshots (handoff.md -> prev1 -> prev2 -> prev3), writes handoff.md and, when
 // `part2` is given, session-rules.md. Never throws; failures come back in the result.
 export function persistHandoff(dir: string, part1: string, part2: string | null): PersistResult {
@@ -73,7 +90,7 @@ export function persistHandoff(dir: string, part1: string, part2: string | null)
   }
   if (result.rotation !== 'error') {
     try {
-      writeFileSync(join(dir, 'handoff.md'), part1)
+      writeAtomic(join(dir, 'handoff.md'), part1)
       result.handoff = 'ok'
     } catch (err) {
       note('handoff', err)
@@ -81,7 +98,7 @@ export function persistHandoff(dir: string, part1: string, part2: string | null)
   }
   if (part2 !== null) {
     try {
-      writeFileSync(join(dir, 'session-rules.md'), part2)
+      writeAtomic(join(dir, 'session-rules.md'), part2)
       result.rules = 'written'
     } catch (err) {
       result.rules = 'error'

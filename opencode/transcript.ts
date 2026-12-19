@@ -12,16 +12,19 @@
 import { CHARS_PER_TOKEN } from './measure'
 import type { HookMessage, HookPart, SessionMsg } from './types'
 
-// A rendered piece. Only tool results are trimmable.
+// A rendered piece. Tool results are trimmable first; tool_use inputs (`inputTrimmable`) are a
+// second tier, used only when trimming every tool result is not enough.
 export interface Block {
   prefix: string
   body: string
   trimmable: boolean
+  inputTrimmable?: boolean
 }
 
 export type RenderedMessage = Block[]
 
 const block = (prefix: string, body: string, trimmable = false): Block => ({ prefix, body, trimmable })
+const toolUseBlock = (prefix: string, body: string): Block => ({ prefix, body, trimmable: false, inputTrimmable: true })
 
 const stringify = (value: unknown): string => {
   if (typeof value === 'string') return value
@@ -63,7 +66,7 @@ export function renderHookMessages(messages: ReadonlyArray<HookMessage>): Render
             break
           }
           case 'tool-call':
-            blocks.push(block(`tool_use ${p.name ?? '?'} (${p.id ?? '?'}): `, stringify(p.input ?? {})))
+            blocks.push(toolUseBlock(`tool_use ${p.name ?? '?'} (${p.id ?? '?'}): `, stringify(p.input ?? {})))
             break
           case 'tool-result': {
             const r = resultText(p.result)
@@ -105,7 +108,7 @@ export function renderSessionMessages(messages: ReadonlyArray<SessionMsg>): Rend
           if (p.type === 'text') {
             if ((p.text ?? '').trim() !== '') blocks.push(block('assistant: ', p.text!.trim()))
           } else if (p.type === 'tool') {
-            blocks.push(block(`tool_use ${p.name ?? '?'} (${p.id ?? '?'}): `, stringify(p.state?.input ?? {})))
+            blocks.push(toolUseBlock(`tool_use ${p.name ?? '?'} (${p.id ?? '?'}): `, stringify(p.state?.input ?? {})))
             const st = p.state
             if (st !== undefined && (st.status === 'completed' || st.status === 'error')) {
               const body =
@@ -147,11 +150,11 @@ const MIN_KEEP_CHARS = 300
 // The trim marker is under this many characters; a result no longer than cap + this stays whole.
 const MARKER_ALLOWANCE = 80
 
-const trimBody = (body: string, cap: number): string => {
+const trimBody = (body: string, cap: number, what = 'tool result'): string => {
   if (body.length <= cap + MARKER_ALLOWANCE) return body
   const half = Math.max(MIN_KEEP_CHARS / 2, Math.floor(cap / 2))
   const cut = body.length - 2 * half
-  return `${body.slice(0, half)}\n[... ${cut} characters of this tool result trimmed to fit ...]\n${body.slice(body.length - half)}`
+  return `${body.slice(0, half)}\n[... ${cut} characters of this ${what} trimmed to fit ...]\n${body.slice(body.length - half)}`
 }
 
 export interface FitResult {
@@ -162,58 +165,73 @@ export interface FitResult {
   droppedMessages: number
 }
 
-// Fits the transcript into `maxChars`. First step: cap every tool result at the same size C,
-// as large as fits, keeping the head and the tail of each result over the cap (so the largest
-// results shrink first and small ones stay whole). If even the smallest cap does not fit, the
-// oldest messages are dropped. The input is not modified.
+// Keeps `keep` characters of a body (the head and the tail halves) and says how many went.
+const cutBody = (body: string, keep: number): string => {
+  const half = Math.max(0, Math.floor(keep / 2))
+  const cut = body.length - 2 * half
+  return `${body.slice(0, half)}\n[... ${cut} characters trimmed to fit ...]\n${body.slice(body.length - half)}`
+}
+
+// Fits the transcript into `maxChars`, in four steps, each only if the one before was not
+// enough:
+//   1. cap every tool result at the same size C, as large as fits, keeping the head and the tail
+//      of each result over the cap (so the largest results shrink first and small ones stay whole);
+//   2. the same for the inputs of tool calls (a written file's whole body, say), results at their
+//      smallest cap;
+//   3. drop the oldest messages, keeping the newest;
+//   4. a hard clamp: shorten the largest remaining pieces until the total fits, so the result
+//      never exceeds `maxChars` (given room for the line prefixes), even with one message left.
+// The input is not modified.
 export function fitTranscript(input: RenderedMessage[], maxChars: number): FitResult {
   const copy: RenderedMessage[] = input.map((m) => m.map((b) => ({ ...b })))
   const total = (): number => transcriptChars(copy)
-  const result = (trimmedBlocks: number, trimmedChars: number, droppedMessages: number): FitResult => ({
-    messages: copy,
-    chars: total(),
-    trimmedBlocks,
-    trimmedChars,
-    droppedMessages,
-  })
-  if (total() <= maxChars) return result(0, 0, 0)
+  let trimmedBlocks = 0
+  let trimmedChars = 0
+  let dropped = 0
+  const result = (): FitResult => ({ messages: copy, chars: total(), trimmedBlocks, trimmedChars, droppedMessages: dropped })
+  if (total() <= maxChars) return result()
 
-  const trimmable = copy.flat().filter((b) => b.trimmable)
-  const sizeAt = (cap: number): number => {
+  const floor = 2 * MIN_KEEP_CHARS
+  const sizeAt = (blocks: Block[], cap: number): number => {
     let n = total()
-    for (const b of trimmable) {
+    for (const b of blocks) {
       if (b.body.length > cap + MARKER_ALLOWANCE) n -= b.body.length - (cap + MARKER_ALLOWANCE)
     }
     return n
   }
-  const floor = 2 * MIN_KEEP_CHARS
-  let trimmedBlocks = 0
-  let trimmedChars = 0
-  const apply = (cap: number): void => {
-    for (const b of trimmable) {
+  const apply = (blocks: Block[], cap: number, what: string): void => {
+    for (const b of blocks) {
       const before = b.body.length
-      b.body = trimBody(b.body, cap)
+      b.body = trimBody(b.body, cap, what)
       if (b.body.length !== before) {
         trimmedBlocks += 1
         trimmedChars += before - b.body.length
       }
     }
   }
-  if (sizeAt(floor) <= maxChars) {
-    // Largest cap that fits, by bisection.
+  // Caps `blocks` at the largest size that fits; false when even the smallest cap does not fit
+  // (the blocks are then left at the smallest cap).
+  const capToFit = (blocks: Block[], what: string): boolean => {
+    if (sizeAt(blocks, floor) > maxChars) {
+      apply(blocks, floor, what)
+      return false
+    }
     let lo = floor
-    let hi = Math.max(floor, ...trimmable.map((b) => b.body.length))
+    let hi = Math.max(floor, ...blocks.map((b) => b.body.length))
     while (lo < hi) {
       const mid = Math.floor((lo + hi + 1) / 2)
-      if (sizeAt(mid) <= maxChars) lo = mid
+      if (sizeAt(blocks, mid) <= maxChars) lo = mid
       else hi = mid - 1
     }
-    apply(lo)
-    return result(trimmedBlocks, trimmedChars, 0)
+    apply(blocks, lo, what)
+    return true
   }
-  apply(floor)
-  // Still too big: drop the oldest messages, keep the newest.
-  let dropped = 0
+
+  const flat = copy.flat()
+  if (capToFit(flat.filter((b) => b.trimmable), 'tool result')) return result()
+  if (capToFit(flat.filter((b) => b.inputTrimmable === true), 'tool input')) return result()
+
+  // Drop the oldest messages, keep the newest.
   while (copy.length > 1 && total() > maxChars) {
     copy.shift()
     dropped += 1
@@ -221,7 +239,20 @@ export function fitTranscript(input: RenderedMessage[], maxChars: number): FitRe
   if (dropped > 0) {
     copy.unshift([block('', `[${dropped} earlier messages left out to fit the model's window]`)])
   }
-  return result(trimmedBlocks, trimmedChars, dropped)
+  // Hard clamp: the largest body first, until the total fits or nothing more can shrink.
+  while (total() > maxChars) {
+    const biggest = copy.flat().reduce<Block | null>((a, b) => (a === null || b.body.length > a.body.length ? b : a), null)
+    if (biggest === null) break
+    const excess = total() - maxChars
+    const marker = cutBody('', 0).length + 12 // the marker plus room for its digits
+    const keep = Math.max(0, biggest.body.length - excess - marker)
+    const next = cutBody(biggest.body, keep)
+    if (next.length >= biggest.body.length) break // too small to shrink: nothing left to trim
+    trimmedBlocks += 1
+    trimmedChars += biggest.body.length - next.length
+    biggest.body = next
+  }
+  return result()
 }
 
 // The newest part of a transcript for the safety check: tool results are cut to `toolCap`

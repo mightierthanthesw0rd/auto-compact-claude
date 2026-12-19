@@ -45,8 +45,12 @@ export const OC_DEFAULTS: OcOptions = {
   log: true,
 }
 
-const positive = (v: unknown, fallback: number): number =>
-  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback
+// A timer longer than 2^31-1 ms overflows setTimeout and fires at once, so every call would
+// time out immediately; no sensible handoff or check takes an hour.
+export const MAX_TIMEOUT_MS = 60 * 60_000
+
+const positive = (v: unknown, fallback: number, max = Infinity): number =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, max) : fallback
 
 export function resolveOptions(raw: Readonly<Record<string, unknown>> | undefined): {
   trigger: TriggerConfig
@@ -67,8 +71,8 @@ export function resolveOptions(raw: Readonly<Record<string, unknown>> | undefine
     oc: {
       includeReasoning: src.includeReasoning === true,
       safetyTailChars: positive(src.safetyTailChars, OC_DEFAULTS.safetyTailChars),
-      safetyTimeoutMs: positive(src.safetyTimeoutMs, OC_DEFAULTS.safetyTimeoutMs),
-      handoffTimeoutMs: positive(src.handoffTimeoutMs, OC_DEFAULTS.handoffTimeoutMs),
+      safetyTimeoutMs: positive(src.safetyTimeoutMs, OC_DEFAULTS.safetyTimeoutMs, MAX_TIMEOUT_MS),
+      handoffTimeoutMs: positive(src.handoffTimeoutMs, OC_DEFAULTS.handoffTimeoutMs, MAX_TIMEOUT_MS),
       promptTokenBudget: positive(src.promptTokenBudget, OC_DEFAULTS.promptTokenBudget),
       log: src.log !== false,
     },
