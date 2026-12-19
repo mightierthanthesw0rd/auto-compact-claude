@@ -12,6 +12,7 @@ declare module 'node:fs' {
   export function readFileSync(path: string | URL, encoding: 'utf8'): string
   export function realpathSync(path: string): string
   export function renameSync(from: string, to: string): void
+  export function symlinkSync(target: string, path: string): void
   export function rmSync(path: string, options?: { force?: boolean; recursive?: boolean }): void
   export function writeFileSync(path: string, data: string): void
 }
