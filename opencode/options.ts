@@ -49,7 +49,12 @@ export function resolveOptions(raw: Readonly<Record<string, unknown>> | undefine
   oc: OcOptions
 } {
   const src = raw ?? {}
-  const trigger = normalizeConfig({ softThreshold: OC_DEFAULT_SOFT, hardThreshold: OC_DEFAULT_HARD, ...src })
+  const trigger = normalizeConfig(src)
+  // The two thresholds have OpenCode defaults; a missing or invalid value gets those, not the
+  // Claude Code ones that normalizeConfig falls back to.
+  const valid = (v: unknown): boolean => typeof v === 'number' && Number.isFinite(v) && v >= 1
+  if (!valid(src.softThreshold)) trigger.softThreshold = OC_DEFAULT_SOFT
+  if (!valid(src.hardThreshold)) trigger.hardThreshold = OC_DEFAULT_HARD
   // No countdown banner on OpenCode: there is no TUI part, so the check starts at once.
   trigger.countdownSeconds = 0
   return {
