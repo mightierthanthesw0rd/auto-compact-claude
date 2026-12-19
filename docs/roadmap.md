@@ -43,3 +43,15 @@ Built in v1.1.0 (2026-12-19): `/auto-compact:thresholds` shows the options in ef
 ## 4. Retired: say so on screen when auto-compact compacts
 
 Built in v1.1.0 (2026-12-19): after a compaction the plugin's own trigger started and whose handoff stood, a notice shows in the band above the prompt. The full entry is in git history before this change. The number is kept so that other references stay valid.
+
+## 5. The handoff may list a slash command that already ran as a pending question
+
+**The problem.** A slash command the user types (such as `/auto-compact:thresholds` or `/auto-compact:pause`) appears in the transcript as a command row, followed by a second row holding the command's output (`<local-command-stdout>`). The model writing the handoff can read the command row as a request it has not carried out yet, and list it under Awaiting User. The next session might then ask the user a pointless question, or run the command again.
+
+**What was seen.** Once. In the v1.1.0 live CLI run (2026-12-19, Claude Code 2.1.353, Haiku), `/auto-compact:thresholds` ran and printed its output before a plugin compaction. The handoff said under Awaiting User: "Do you still want /auto-compact:thresholds run (it shows the auto-compact thresholds, context size and trigger state)? I have not run it." **[observed]** This was the only live run so far in which a plugin command ran before a handoff. The earlier runs (L4, L6a) had none, so how often this happens is unknown. **[observed]** The handoff prompt (`hooks/lib/prompts.ts`) gives no guidance on command rows. **[read]**
+
+**Decided for now.** v1.1.0 ships with this as a known limit (Alden, 2026-12-19). **Testing is required before deciding whether to build a fix.**
+
+**A possible fix.** Add a short paragraph to the handoff prompt. It would explain that command rows are things the user did in the interface, not requests to the model. A command whose output is shown has already run, so what the next session needs is the result, if anything. It would give close calls: pause, the thresholds command, a command that failed, and a command row with no visible output. The cost is about 800 more characters in every handoff request. The draft text is in the maintainer's notes (`build/10_thresholds_and_notice/`, not in the repository).
+
+**What would start the work.** A measurement run: repeat the steps (run `/auto-compact:thresholds`, then force a plugin compaction) about 5 times with Haiku and 3 times with Sonnet. The estimated total is about $0.40, with a cap of $0.50. Count how many handoffs list the command as pending, then decide from that count whether to build the fix.
